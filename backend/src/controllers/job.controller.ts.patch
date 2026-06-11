@@ -1,0 +1,41 @@
+export const getMyJobs = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user?._id;
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    // 1. Find TaskLibraries assigned to this employee
+    const assignedTaskLibraries = await TaskLibrary.find({ employees: userId, isActive: true });
+    const taskLibraryIds = assignedTaskLibraries.map(t => t._id);
+
+    // 2. Find Jobs containing those TaskLibraries
+    const activeJobs = await Job.find({ status: 'active', tasks: { $in: taskLibraryIds } }).populate('tasks').sort({ createdAt: -1 });
+
+    const filteredJobs = activeJobs.map(job => {
+      // Filter out tasks not assigned to this user if needed, or return the whole job.
+      // Usually, if they are assigned to ANY task in the job, they see the job.
+      // We'll count the number of tasks assigned specifically to them.
+      const assignedTasks = job.tasks.filter((t: any) => 
+        t.employees && t.employees.some((empId: any) => empId.toString() === userId.toString())
+      );
+
+      return {
+        _id: job._id,
+        jobNumber: job.jobNumber,
+        trailerBrand: job.trailerBrand,
+        trailerSerial: job.trailerSerial,
+        category: job.category,
+        status: job.status,
+        assignedTasksCount: assignedTasks.length,
+        createdAt: job.createdAt
+      };
+    });
+
+    res.status(200).json({ success: true, jobs: filteredJobs });
+  } catch (error) {
+    console.error('Error fetching my jobs:', error);
+    res.status(500).json({ success: false, message: 'Internal server error fetching your jobs' });
+  }
+};
