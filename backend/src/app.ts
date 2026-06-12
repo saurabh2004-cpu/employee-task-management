@@ -18,7 +18,8 @@ dotenv.config();
 
 export const app = express();
 
-const allowedOrigins = process.env.CORS_ORIGINS?.split(",").map((origin) => origin.trim()) || ["*"];
+// const allowedOrigins = process.env.CORS_ORIGINS?.split(",").map((origin) => origin.trim()) || ["*"];
+const allowedOrigins = ["http://localhost:5173", "https://springgreen-nightingale-322452.hostingersite.com"];
 
 app.use(cors({
     origin: allowedOrigins,

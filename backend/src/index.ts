@@ -7,11 +7,11 @@ import { initRedis } from "./services/redis.service.js";
 (async () => {
     try {
         await connectDb();
-        
-        await initRedis();
+
+        // await initRedis();
 
         const httpServer = http.createServer(app);
-        
+
         initSocket(httpServer);
 
         const port = process.env.PORT || 3000;
