@@ -8,7 +8,7 @@ import { initRedis } from "./services/redis.service.js";
     try {
         await connectDb();
 
-        // await initRedis();
+        // await initRedis(); 
 
         const httpServer = http.createServer(app);
 

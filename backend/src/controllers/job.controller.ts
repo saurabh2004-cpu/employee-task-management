@@ -3,6 +3,8 @@ import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
 import { Job } from '../models/job.model.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
 import { AuditLog } from '../models/auditLog.model.js';
+import { JobTimeLog } from '../models/jobTimeLog.model.js';
+import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { z } from 'zod';
 import { create } from 'domain';
 
@@ -10,12 +12,14 @@ export const createJobSchema = z.object({
   body: z.object({
     trailerBrand: z.string().min(1),
     trailerSerial: z.string().min(1),
-    category: z.enum(['internal_pdi', 'customer_repair', 'warranty']),
+    customerName: z.string().optional(),
+    customerNumber: z.string().optional(),
+    category: z.string().min(1),
     taskLibraryIds: z.array(z.string()).optional(),
     newTasks: z.array(z.object({
       name: z.string().min(1),
-      category: z.enum(['internal_pdi', 'customer_repair', 'warranty']).optional(),
-      estimatedMinutes: z.coerce.number().optional(),
+      category: z.string().min(1).optional(),
+      estimatedMinutes: z.coerce.number().min(0, 'Estimated minutes cannot be negative').optional(),
       displayOrder: z.coerce.number().optional(),
       isActive: z.boolean().optional(),
       employees: z.array(z.string()).optional()
@@ -25,7 +29,7 @@ export const createJobSchema = z.object({
 
 export const updateJobStatusSchema = z.object({
   body: z.object({
-    status: z.enum(['completed', 'deleted']),
+    status: z.enum(['active', 'completed', 'deleted']),
     deletedReason: z.string().optional(),
   }),
 });
@@ -34,12 +38,14 @@ export const updateJobSchema = z.object({
   body: z.object({
     trailerBrand: z.string().optional(),
     trailerSerial: z.string().optional(),
-    category: z.enum(['internal_pdi', 'customer_repair', 'warranty']).optional(),
+    customerName: z.string().optional(),
+    customerNumber: z.string().optional(),
+    category: z.string().min(1).optional(),
     taskLibraryIds: z.array(z.string()).optional(),
     newTasks: z.array(z.object({
       name: z.string().min(1),
-      category: z.enum(['internal_pdi', 'customer_repair', 'warranty']).optional(),
-      estimatedMinutes: z.coerce.number().optional(),
+      category: z.string().min(1).optional(),
+      estimatedMinutes: z.coerce.number().min(0, 'Estimated minutes cannot be negative').optional(),
       displayOrder: z.coerce.number().optional(),
       isActive: z.boolean().optional(),
       employees: z.array(z.string()).optional()
@@ -50,7 +56,7 @@ export const updateJobSchema = z.object({
 
 export const createJob = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { trailerBrand, trailerSerial, category, taskLibraryIds, newTasks } = req.body;
+    const { trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, newTasks } = req.body;
 
     let finalTaskIds: string[] = taskLibraryIds || [];
 
@@ -88,6 +94,8 @@ export const createJob = async (req: Request, res: Response): Promise<void> => {
       jobNumber,
       trailerBrand,
       trailerSerial,
+      customerName,
+      customerNumber,
       category,
       tasks: finalTaskIds as any,
       createdBy: req.user._id,
@@ -110,7 +118,7 @@ export const getJobs = async (req: Request, res: Response): Promise<void> => {
     const { status, category } = req.query;
     const filter: any = {};
     if (status) filter.status = status;
-    else filter.status = { $ne: 'deleted' }; // Default to not deleted
+    else filter.status = 'active'; // Default to active only
     if (category) filter.category = category;
 
     const jobs = await Job.find(filter).sort({ createdAt: -1 });
@@ -136,12 +144,14 @@ export const updateJobStatus = async (req: Request, res: Response): Promise<void
       return;
     }
 
-    if (job.status !== 'active') {
-      res.status(400).json({ success: false, message: `Cannot update a job that is already ${job.status}` });
+    if (job.status === status) {
+      res.status(400).json({ success: false, message: `Job is already ${job.status}` });
       return;
     }
 
+    const previousStatus = job.status;
     job.status = status;
+
     if (status === 'completed') {
       job.completedAt = new Date();
     } else if (status === 'deleted') {
@@ -156,6 +166,22 @@ export const updateJobStatus = async (req: Request, res: Response): Promise<void
         targetCollection: 'jobs',
         reason: deletedReason,
       });
+    } else if (status === 'active') {
+      // Clear out completion and deletion properties when restoring
+      job.deletedAt = undefined as any;
+      job.deletedReason = undefined as any;
+      job.completedAt = undefined as any;
+      
+      // Audit log for restore
+      if (previousStatus === 'deleted') {
+        await AuditLog.create({
+          action: 'JOB_RESTORED',
+          performedBy: req.user._id,
+          targetId: job._id,
+          targetCollection: 'jobs',
+          reason: 'Restored from trash',
+        });
+      }
     }
 
     await job.save();
@@ -176,17 +202,43 @@ export const getJobById = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const taskStatuses = await JobTaskStatus.find({ jobId: id as string });
+    const taskStatuses = await JobTaskStatus.find({ jobId: job._id });
     const statusMap = new Map(taskStatuses.map(ts => [ts.taskId.toString(), ts.status]));
 
-    const jobObj = job.toObject();
+    const userId = req.user?._id;
+    let employeeJobTime = 0;
+    const taskTimeMap = new Map<string, number>();
+
+    if (userId) {
+      const jobLogs = await JobTimeLog.find({ jobId: job._id, userId });
+      jobLogs.forEach(log => {
+        const end = log.endedAt ? new Date(log.endedAt) : new Date();
+        const start = new Date(log.startedAt);
+        employeeJobTime += (end.getTime() - start.getTime()) / 60000;
+      });
+
+      const taskLogs = await TaskTimeLog.find({ jobId: job._id, userId });
+      taskLogs.forEach(log => {
+        const taskIdStr = log.taskId.toString();
+        const end = log.endedAt ? new Date(log.endedAt) : new Date();
+        const start = new Date(log.startedAt);
+        const mins = (end.getTime() - start.getTime()) / 60000;
+        const currentSum = taskTimeMap.get(taskIdStr) || 0;
+        taskTimeMap.set(taskIdStr, currentSum + mins);
+      });
+    }
+
+    const jobObj = job.toObject() as any;
+    jobObj.employeeJobTime = Math.round(employeeJobTime);
     jobObj.tasks = jobObj.tasks.map((task: any) => ({
       ...task,
-      status: statusMap.get(task._id.toString()) || 'pending'
+      status: statusMap.get(task._id.toString()) || 'pending',
+      employeeTaskTime: Math.round(taskTimeMap.get(task._id.toString()) || 0)
     }));
 
     res.status(200).json({ success: true, job: jobObj });
   } catch (error) {
+    console.error('Error fetching job details:', error);
     res.status(500).json({ success: false, message: 'Internal server error fetching job details' });
   }
 };
@@ -194,7 +246,7 @@ export const getJobById = async (req: Request, res: Response): Promise<void> => 
 export const updateJob = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { trailerBrand, trailerSerial, category, taskLibraryIds, newTasks } = req.body;
+    const { trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, newTasks } = req.body;
 
     if (!req.user?._id) {
       res.status(401).json({ success: false, message: 'Unauthorized' });
@@ -242,9 +294,11 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
       job.tasks = finalTaskIds as any;
     }
 
-    if (trailerBrand) job.trailerBrand = trailerBrand;
-    if (trailerSerial) job.trailerSerial = trailerSerial;
-    if (category) job.category = category;
+    if (trailerBrand !== undefined) job.trailerBrand = trailerBrand;
+    if (trailerSerial !== undefined) job.trailerSerial = trailerSerial;
+    if (customerName !== undefined) job.customerName = customerName;
+    if (customerNumber !== undefined) job.customerNumber = customerNumber;
+    if (category !== undefined) job.category = category;
 
     await job.save();
     res.status(200).json({ success: true, job });

@@ -3,6 +3,9 @@ import dotenv from "dotenv";
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import path from "path";
+import mongoSanitize from "express-mongo-sanitize";
+import xss from "xss";
+import rateLimit from "express-rate-limit";
 
 import authRoutes from "./routes/auth.routes.js";
 import userRoutes from "./routes/user.routes.js";
@@ -13,6 +16,8 @@ import reportRoutes from "./routes/report.routes.js";
 import jobTimeLogRoutes from "./routes/jobTimeLog.routes.js";
 import taskTimeLogRoutes from "./routes/taskTimeLog.routes.js";
 import calendarRoutes from "./routes/calendar.routes.js";
+import trailerBrandRoutes from "./routes/trailerBrand.routes.js";
+import categoryRoutes from "./routes/category.routes.js";
 
 dotenv.config();
 
@@ -30,6 +35,42 @@ app.use(express.json());
 app.use(cookieParser());
 app.use("/public", express.static(path.join(process.cwd(), "public")));
 
+// Data sanitization against NoSQL query injection
+app.use((req, res, next) => {
+    if (req.body) mongoSanitize.sanitize(req.body, { replaceWith: '_' });
+    if (req.query) mongoSanitize.sanitize(req.query, { replaceWith: '_' });
+    if (req.params) mongoSanitize.sanitize(req.params, { replaceWith: '_' });
+    next();
+});
+
+// Helper for deep in-place XSS sanitization
+const sanitizeXSS = (obj: any) => {
+    if (typeof obj !== 'object' || obj === null) return;
+    for (const key in obj) {
+        if (typeof obj[key] === 'string') {
+            obj[key] = xss(obj[key]);
+        } else if (typeof obj[key] === 'object') {
+            sanitizeXSS(obj[key]);
+        }
+    }
+};
+
+// Data sanitization against XSS
+app.use((req, res, next) => {
+    if (req.body) sanitizeXSS(req.body);
+    if (req.query) sanitizeXSS(req.query);
+    if (req.params) sanitizeXSS(req.params);
+    next();
+});
+
+// Rate Limiting
+const limiter = rateLimit({
+  max: 100, // 100 requests per window
+  windowMs: 60 * 1000, // 1 minute
+  message: { success: false, message: 'Too many requests from this IP, please try again in a minute' }
+});
+app.use('/api', limiter);
+
 // API Routes
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
@@ -40,6 +81,8 @@ app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/job-time-logs', jobTimeLogRoutes);
 app.use('/api/v1/task-time-logs', taskTimeLogRoutes);
 app.use('/api/v1/calendar', calendarRoutes);
+app.use('/api/v1/trailer-brands', trailerBrandRoutes);
+app.use('/api/v1/categories', categoryRoutes);
 
 app.get('/health', (req: express.Request, res: express.Response) => {
     res.status(200).json({

@@ -4,10 +4,13 @@ import bcrypt from 'bcryptjs';
 import { Timepunch } from '../models/timepunch.model.js';
 import { Job } from '../models/job.model.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
+import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
 import { calculateDailyPunchSummary } from '../services/reporting.service.js';
 import { getEmployeeStatus } from '../services/redis.service.js';
 import mongoose from 'mongoose';
 import { z } from 'zod';
+import { sendEmail } from '../services/mail.service.js';
+import { generateNextEmployeeNumber } from '../utils/user.utils.js';
 
 export const createUserSchema = z.object({
   body: z.object({
@@ -16,6 +19,7 @@ export const createUserSchema = z.object({
     phone: z.coerce.string().optional().nullable(),
     password: z.string().optional().nullable(),
     role: z.nativeEnum(Roles),
+    employeeNumber: z.string().optional(),
   }),
 });
 
@@ -32,7 +36,7 @@ export const updateUserSchema = z.object({
 
 export const createUser = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, email, phone, role, password } = req.body;
+    const { name, email, phone, role, password, employeeNumber } = req.body;
 
     const existingUser = await User.findOne({ email: email.toLowerCase() });
     if (existingUser) {
@@ -49,19 +53,59 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
 
     let newUser;
     if (role === Roles.EMPLOYEE) {
-      const count = await User.countDocuments({ role: Roles.EMPLOYEE });
-      const employeeNumber = `EMP-${(count + 1).toString().padStart(4, '0')}`;
+      let finalEmployeeNumber = employeeNumber;
+      let retries = 3;
+      let savedSuccessfully = false;
 
-      passwordHash = await bcrypt.hash(employeeNumber, salt)
+      while (retries > 0 && !savedSuccessfully) {
+        try {
+          if (!employeeNumber) {
+            finalEmployeeNumber = await generateNextEmployeeNumber();
+          }
 
-      newUser = await User.create({
-        employeeNumber,
-        name,
-        email: email.toLowerCase(),
-        phone,
-        passwordHash,
-        role,
-      });
+          const empPasswordHash = await bcrypt.hash(finalEmployeeNumber, salt);
+
+          newUser = new User({
+            employeeNumber: finalEmployeeNumber,
+            name,
+            email: email.toLowerCase(),
+            phone,
+            passwordHash: passwordHash || empPasswordHash,
+            role,
+          });
+
+          await newUser.save();
+          savedSuccessfully = true;
+        } catch (error: any) {
+          if (error.code === 11000 && error.message && error.message.includes('employeeNumber')) {
+            if (employeeNumber) {
+              res.status(400).json({ success: false, message: 'Employee Number already registered to an active user profile.' });
+              return;
+            }
+            retries--;
+            if (retries === 0) {
+              res.status(400).json({ success: false, message: 'Could not generate a unique Employee Number. Please try again or provide one manually.' });
+              return;
+            }
+            continue;
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      // Send Welcome Email
+      const welcomeBody = `Hello ${name},\n\nYour employee account has been created.\n\nEmployee Number:\n${finalEmployeeNumber}\n\nDefault Password:\n${finalEmployeeNumber}\n\nPlease login and change your password after first login.\n\nRegards,\nManagement Team`;
+      
+      try {
+        await sendEmail({
+          to: email.toLowerCase(),
+          subject: 'Your Employee Account Has Been Created',
+          text: welcomeBody
+        });
+      } catch (err) {
+        console.error("Could not send welcome email:", err);
+      }
     } else {
       newUser = await User.create({
         name,
@@ -70,6 +114,10 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
         passwordHash,
         role,
       });
+    }
+
+    if (!newUser) {
+      throw new Error('User creation failed');
     }
 
     const userObj = newUser.toObject();
@@ -168,7 +216,31 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
       return;
     }
 
-    const profile = await User.findById(userId).select('-passwordHash');
+    let profile = await User.findById(userId).select('-passwordHash');
+
+    let validSuspendedWork = null;
+    if (profile?.suspendedWork && profile.suspendedWork.jobId && profile.suspendedWork.taskId) {
+      const taskStatus = await JobTaskStatus.findOne({
+        jobId: profile.suspendedWork.jobId,
+        taskId: profile.suspendedWork.taskId
+      });
+
+      if (taskStatus && taskStatus.status !== 'completed') {
+        const sJob = await Job.findById(profile.suspendedWork.jobId).select('jobNumber');
+        const sTask = await TaskLibrary.findById(profile.suspendedWork.taskId).select('name');
+        
+        validSuspendedWork = {
+          jobId: profile.suspendedWork.jobId,
+          taskId: profile.suspendedWork.taskId,
+          jobNumber: sJob?.jobNumber || 'Unknown Job',
+          taskName: sTask?.name || 'Unknown Task'
+        };
+      } else {
+        // Clear it if it's already completed
+        await User.findByIdAndUpdate(userId, { $set: { suspendedWork: null } });
+        profile = await User.findById(userId).select('-passwordHash');
+      }
+    }
 
     // Get state directly from Redis
     const currentStatusData = await getEmployeeStatus(userId.toString()) || {};
@@ -193,7 +265,8 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
       currentStatus,
       activeJobDetails,
       activeTaskDetails,
-      summary
+      summary,
+      suspendedWork: validSuspendedWork
     });
   } catch (error) {
     console.error('Error fetching employee dashboard:', error);

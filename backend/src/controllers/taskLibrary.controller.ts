@@ -1,13 +1,14 @@
 import type { Request, Response } from 'express';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
+import { Job } from '../models/job.model.js';
 import { z } from 'zod';
 
 export const createTaskSchema = z.object({
   body: z.object({
     employees: z.array(z.string()).min(1, 'At least one employee is required'),
     name: z.string().min(1, 'Task name is required'),
-    category: z.enum(['internal_pdi', 'customer_repair', 'warranty']),
-    estimatedMinutes: z.number().optional(),
+    category: z.string().min(1),
+    estimatedMinutes: z.number().min(0, 'Estimated minutes cannot be negative').optional(),
     displayOrder: z.number().optional(),
   }),
 });
@@ -16,8 +17,8 @@ export const updateTaskSchema = z.object({
   body: z.object({
     employees: z.array(z.string()).min(1, 'At least one employee is required').optional(),
     name: z.string().optional(),
-    category: z.enum(['internal_pdi', 'customer_repair', 'warranty']).optional(),
-    estimatedMinutes: z.number().optional(),
+    category: z.string().min(1).optional(),
+    estimatedMinutes: z.number().min(0, 'Estimated minutes cannot be negative').optional(),
     displayOrder: z.number().optional(),
     isActive: z.boolean().optional(),
   }),
@@ -41,8 +42,32 @@ export const getTasksByFilter = async (req: Request, res: Response): Promise<voi
       filter.isActive = isActive === 'true';
     }
 
-    const tasks = await TaskLibrary.find(filter).sort({ category: 1, displayOrder: 1 });
-    res.status(200).json({ success: true, tasks });
+    const tasks = await TaskLibrary.find(filter).sort({ category: 1, displayOrder: 1 }).lean();
+    
+    const taskIds = tasks.map(t => t._id);
+    const jobs = await Job.find({ tasks: { $in: taskIds } }).select('jobNumber tasks').lean();
+    
+    const taskJobMap = new Map();
+    jobs.forEach(job => {
+      job.tasks.forEach((taskId: any) => {
+        const idStr = taskId.toString();
+        if (!taskJobMap.has(idStr)) {
+           taskJobMap.set(idStr, job.jobNumber);
+        } else {
+           const existing = taskJobMap.get(idStr);
+           if (!existing.includes(job.jobNumber)) {
+             taskJobMap.set(idStr, existing + ', ' + job.jobNumber);
+           }
+        }
+      });
+    });
+
+    const tasksWithJobs = tasks.map(t => ({
+      ...t,
+      jobNumber: taskJobMap.get(t._id.toString()) || '-'
+    }));
+
+    res.status(200).json({ success: true, tasks: tasksWithJobs });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Internal server error fetching tasks' });
   }
@@ -65,8 +90,32 @@ export const updateTask = async (req: Request, res: Response): Promise<void> => 
 
 export const getAllTasks = async (req: Request, res: Response): Promise<void> => {
   try {
-    const tasks = await TaskLibrary.find().sort({ category: 1, displayOrder: 1 });
-    res.status(200).json({ success: true, tasks });
+    const tasks = await TaskLibrary.find().sort({ category: 1, displayOrder: 1 }).lean();
+    
+    const taskIds = tasks.map(t => t._id);
+    const jobs = await Job.find({ tasks: { $in: taskIds } }).select('jobNumber tasks').lean();
+    
+    const taskJobMap = new Map();
+    jobs.forEach(job => {
+      job.tasks.forEach((taskId: any) => {
+        const idStr = taskId.toString();
+        if (!taskJobMap.has(idStr)) {
+           taskJobMap.set(idStr, job.jobNumber);
+        } else {
+           const existing = taskJobMap.get(idStr);
+           if (!existing.includes(job.jobNumber)) {
+             taskJobMap.set(idStr, existing + ', ' + job.jobNumber);
+           }
+        }
+      });
+    });
+
+    const tasksWithJobs = tasks.map(t => ({
+      ...t,
+      jobNumber: taskJobMap.get(t._id.toString()) || '-'
+    }));
+
+    res.status(200).json({ success: true, tasks: tasksWithJobs });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Internal server error fetching tasks' });
   }

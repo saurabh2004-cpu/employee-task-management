@@ -1,4 +1,8 @@
 import { createClient } from 'redis';
+import { User, Roles } from '../models/user.model.js';
+import { Timepunch } from '../models/timepunch.model.js';
+import { JobTimeLog } from '../models/jobTimeLog.model.js';
+import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 
 export type RedisClientType = ReturnType<typeof createClient>;
 
@@ -15,6 +19,19 @@ export const initRedis = async () => {
     redis.on('error', (err) => console.error('Redis connection error:', err));
     
     await redis.connect();
+
+    // REDIS-008: Boot sequence hydration
+    await syncAllStatusesWithMongo();
+
+    // REDIS-009: Background synchronization loop (5 minutes)
+    setInterval(async () => {
+      try {
+        await syncAllStatusesWithMongo();
+      } catch (err) {
+        console.error('Error during Redis background sync:', err);
+      }
+    }, 5 * 60 * 1000);
+
   } catch (error) {
     console.error('Failed to initialize Redis:', error);
     redis = null;
@@ -25,9 +42,19 @@ export const initRedis = async () => {
 const inMemoryStatusCache = new Map<string, string>();
 
 export const updateEmployeeStatus = async (userId: string, payload: any) => {
+  // Derive standardized status property
+  if (payload.punchType === 'ready') {
+    payload.status = payload.currentTask ? 'working_task' : 'standby';
+  } else if (['pause', 'meal', 'out'].includes(payload.punchType)) {
+    payload.status = payload.punchType;
+  } else {
+    payload.status = 'standby'; // Default fallback
+  }
+
   const payloadStr = JSON.stringify(payload);
   if (redis && redis.isOpen) {
-    await redis.set(`employee_status:${userId}`, payloadStr);
+    // REDIS-010: Enforce 24-hour TTL expiration
+    await redis.setEx(`employee_status:${userId}`, 86400, payloadStr);
   } else {
     inMemoryStatusCache.set(`employee_status:${userId}`, payloadStr);
   }
@@ -65,10 +92,75 @@ export const getEmployeeStatus = async (userId: string) => {
   if (redis && redis.isOpen) {
     const val = await redis.get(`employee_status:${userId}`);
     if (val) return JSON.parse(val);
-    return null;
+    
+    // REDIS-010: Cache Miss / Expiration Fallback
+    return await syncEmployeeStatusWithMongo(userId);
   } else {
     const val = inMemoryStatusCache.get(`employee_status:${userId}`);
     if (val) return JSON.parse(val);
-    return null;
+    
+    // REDIS-010: In-Memory Fallback
+    return await syncEmployeeStatusWithMongo(userId);
+  }
+};
+
+export const syncEmployeeStatusWithMongo = async (userId: string) => {
+  const latestPunch = await Timepunch.findOne({ userId }).sort({ punchedAt: -1 });
+  let punchType = 'out';
+  let since = new Date().toISOString();
+
+  if (latestPunch) {
+    punchType = latestPunch.punchType;
+    since = latestPunch.punchedAt.toISOString();
+  }
+
+  const payload: any = { punchType, since };
+
+  if (punchType === 'ready') {
+    const activeJob = await JobTimeLog.findOne({ userId, endedAt: { $exists: false } });
+    if (activeJob) {
+      payload.currentJob = activeJob.jobId;
+    }
+
+    const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
+    if (activeTask) {
+      payload.currentTask = activeTask.taskId;
+    }
+  }
+
+  await updateEmployeeStatus(userId, payload);
+  return payload;
+};
+
+export const syncAllStatusesWithMongo = async () => {
+  console.log('Synchronizing Redis cache with MongoDB states...');
+  const employees = await User.find({ role: Roles.EMPLOYEE, isActive: true });
+  for (const emp of employees) {
+    await syncEmployeeStatusWithMongo(emp._id.toString());
+  }
+};
+
+export const blacklistToken = async (token: string, expiresAtUnix: number) => {
+  const now = Math.floor(Date.now() / 1000);
+  const ttl = expiresAtUnix - now;
+  if (ttl <= 0) return;
+
+  if (redis && redis.isOpen) {
+    await redis.setEx(`jwt_blacklist:${token}`, ttl, 'true');
+  } else {
+    inMemoryStatusCache.set(`jwt_blacklist:${token}`, 'true');
+    // Basic cleanup for in-memory
+    setTimeout(() => {
+      inMemoryStatusCache.delete(`jwt_blacklist:${token}`);
+    }, ttl * 1000);
+  }
+};
+
+export const isTokenBlacklisted = async (token: string): Promise<boolean> => {
+  if (redis && redis.isOpen) {
+    const val = await redis.get(`jwt_blacklist:${token}`);
+    return !!val;
+  } else {
+    return inMemoryStatusCache.has(`jwt_blacklist:${token}`);
   }
 };

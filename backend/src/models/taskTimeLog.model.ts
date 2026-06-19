@@ -45,4 +45,7 @@ const taskTimeLogSchema = new Schema<ITaskTimeLog>(
   { timestamps: true }
 );
 
+taskTimeLogSchema.index({ startedAt: -1, endedAt: -1 });
+taskTimeLogSchema.index({ userId: 1, startedAt: -1 });
+
 export const TaskTimeLog = mongoose.model<ITaskTimeLog>('TaskTimeLog', taskTimeLogSchema);

@@ -56,4 +56,6 @@ const timepunchSchema = new Schema<ITimepunch>(
   { timestamps: true } 
 );
 
+timepunchSchema.index({ userId: 1, punchedAt: -1 });
+
 export const Timepunch = mongoose.model<ITimepunch>('Timepunch', timepunchSchema);

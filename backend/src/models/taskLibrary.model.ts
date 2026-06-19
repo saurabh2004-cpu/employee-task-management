@@ -1,10 +1,10 @@
 import mongoose, { Schema, Document } from 'mongoose';
-import { Categories } from './job.model.js';
+
 
 export interface ITaskLibrary extends Document {
   employees: mongoose.Types.ObjectId[];
   name: string;
-  category: 'internal_pdi' | 'customer_repair' | 'warranty';
+  category: string;
   estimatedMinutes?: number;
   displayOrder: number;
   isActive: boolean;
@@ -26,7 +26,6 @@ const taskLibrarySchema = new Schema<ITaskLibrary>(
     },
     category: {
       type: String,
-      enum: Categories,
       required: true
     },
     estimatedMinutes: {

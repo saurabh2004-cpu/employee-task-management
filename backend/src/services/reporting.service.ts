@@ -11,10 +11,24 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
   endOfDay.setHours(23, 59, 59, 999);
 
   // 1. Query timepunches for the day
-  const punches = await Timepunch.find({
+  const rawPunches = await Timepunch.find({
     userId: new mongoose.Types.ObjectId(userId),
     punchedAt: { $gte: startOfDay, $lte: endOfDay }
   }).sort({ punchedAt: 1 });
+
+  const prevPunch = await Timepunch.findOne({
+    userId: new mongoose.Types.ObjectId(userId),
+    punchedAt: { $lt: startOfDay }
+  }).sort({ punchedAt: -1 });
+
+  const punches = [];
+  if (prevPunch && prevPunch.punchType !== PunchType.OUT) {
+    punches.push({
+      ...prevPunch.toObject(),
+      punchedAt: startOfDay
+    } as any);
+  }
+  punches.push(...rawPunches);
 
   let workMinutes = 0;
   let pauseMinutes = 0;

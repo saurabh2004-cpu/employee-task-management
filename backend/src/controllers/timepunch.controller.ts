@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { Timepunch, PunchType } from '../models/timepunch.model.js';
+import { User } from '../models/user.model.js';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { updateEmployeeStatus } from '../services/redis.service.js';
@@ -21,6 +22,14 @@ const handlePunch = async (req: Request, res: Response, punchType: PunchType) =>
     if (punchType === PunchType.PAUSE || punchType === PunchType.MEAL || punchType === PunchType.OUT) {
       const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
       if (activeTask) {
+        // Save to suspendedWork before ending the task
+        await User.findByIdAndUpdate(userId, {
+          suspendedWork: {
+            jobId: activeTask.jobId,
+            taskId: activeTask.taskId
+          }
+        });
+
         activeTask.endedAt = punchedAt;
         activeTask.durationMinutes = (punchedAt.getTime() - activeTask.startedAt.getTime()) / 60000;
         await activeTask.save();

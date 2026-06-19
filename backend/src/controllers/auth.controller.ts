@@ -4,6 +4,8 @@ import jwt from 'jsonwebtoken';
 import { Roles, User } from '../models/user.model.js';
 import { z } from 'zod';
 import { generateNextEmployeeNumber } from '../utils/user.utils.js';
+import { sendEmail } from '../services/mail.service.js';
+import { blacklistToken } from '../services/redis.service.js';
 
 export const loginSchema = z.object({
   body: z.object({
@@ -20,6 +22,26 @@ export const signUpSchema = z.object({
     name: z.string().min(1, 'Name is required'),
     role: z.enum(Object.values(Roles)),
   }),
+});
+
+export const sendOtpSchema = z.object({
+  body: z.object({
+    email: z.string().email('Invalid email address').min(1, 'Email is required')
+  })
+});
+
+export const verifyOtpSchema = z.object({
+  body: z.object({
+    email: z.string().email('Invalid email address').min(1, 'Email is required'),
+    otp: z.string().min(6, 'OTP must be 6 characters').max(6, 'OTP must be 6 characters')
+  })
+});
+
+export const resetPasswordSchema = z.object({
+  body: z.object({
+    email: z.string().email('Invalid email address').min(1, 'Email is required'),
+    newPassword: z.string().min(8, 'Password must be at least 8 characters')
+  })
 });
 
 export const signUp = async (req: Request, res: Response): Promise<void> => {
@@ -129,7 +151,7 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
       const refreshToken = jwt.sign(
         { userId: user._id },
         jwtSecret,
-        { expiresIn: '30d' }
+        { expiresIn: '30d' } 
       );
 
       // In a real app, you might want to save the refresh token in the DB to allow revoking
@@ -165,6 +187,19 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
 
   export const logout = async (req: Request, res: Response): Promise<void> => {
     try {
+      const token = req.cookies?.accessToken || req.header('Authorization')?.replace('Bearer ', '');
+      
+      if (token) {
+        try {
+          const decoded = jwt.decode(token) as { exp?: number };
+          if (decoded && decoded.exp) {
+            await blacklistToken(token, decoded.exp);
+          }
+        } catch (err) {
+          // Token might be invalid, ignore and proceed to logout
+        }
+      }
+
       const options = {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
@@ -178,6 +213,114 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
         .json({ success: true, message: 'Logged out successfully' });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Internal server error during logout' });
+    }
+  };
+
+  export const sendOtp = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { email } = req.body;
+      const user = await User.findOne({ email: email.toLowerCase() });
+
+      if (!user) {
+        res.status(404).json({ success: false, message: 'User not found' });
+        return;
+      }
+
+      if (!user.isActive) {
+        res.status(403).json({ success: false, message: 'User account is disabled' });
+        return;
+      }
+
+      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      user.resetOtp = otp;
+      user.resetOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+      user.resetOtpVerified = false;
+      user.resetOtpRetries = 0;
+      await user.save();
+
+      const textBody = `Hello,\n\nYour password reset OTP is:\n\n${otp}\n\nThis OTP will expire in 10 minutes.\n\nIf you did not request this reset, please ignore this email.\n\nRegards,\nManagement Team`;
+      
+      await sendEmail({
+        to: user.email,
+        subject: 'Password Reset OTP',
+        text: textBody,
+      });
+
+      res.status(200).json({ success: true, message: 'OTP sent successfully' });
+    } catch (error) {
+      console.error('Send OTP error:', error);
+      res.status(500).json({ success: false, message: 'Internal server error sending OTP' });
+    }
+  };
+
+  export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { email, otp } = req.body;
+      const user = await User.findOne({ email: email.toLowerCase() });
+
+      if (!user) {
+        res.status(404).json({ success: false, message: 'User not found' });
+        return;
+      }
+
+      if (!user.resetOtp || user.resetOtp !== otp) {
+        user.resetOtpRetries = (user.resetOtpRetries || 0) + 1;
+        
+        if (user.resetOtpRetries >= 5) {
+          user.resetOtp = null;
+          user.resetOtpExpiresAt = null;
+          user.resetOtpRetries = 0;
+          await user.save();
+          res.status(429).json({ success: false, message: 'Too many invalid attempts. Request a new OTP.' });
+          return;
+        }
+
+        await user.save();
+        res.status(400).json({ success: false, message: 'Invalid OTP' });
+        return;
+      }
+
+      if (!user.resetOtpExpiresAt || user.resetOtpExpiresAt < new Date()) {
+        res.status(400).json({ success: false, message: 'OTP expired' });
+        return;
+      }
+
+      user.resetOtpVerified = true;
+      await user.save();
+
+      res.status(200).json({ success: true, message: 'OTP verified successfully' });
+    } catch (error) {
+      console.error('Verify OTP error:', error);
+      res.status(500).json({ success: false, message: 'Internal server error verifying OTP' });
+    }
+  };
+
+  export const resetPassword = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { email, newPassword } = req.body;
+      const user = await User.findOne({ email: email.toLowerCase() });
+
+      if (!user) {
+        res.status(404).json({ success: false, message: 'User not found' });
+        return;
+      }
+
+      if (!user.resetOtpVerified) {
+        res.status(400).json({ success: false, message: 'OTP not verified' });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(newPassword, 10);
+      user.passwordHash = passwordHash;
+      user.resetOtp = null;
+      user.resetOtpExpiresAt = null;
+      user.resetOtpVerified = false;
+      await user.save();
+
+      res.status(200).json({ success: true, message: 'Password reset successfully' });
+    } catch (error) {
+      console.error('Reset password error:', error);
+      res.status(500).json({ success: false, message: 'Internal server error resetting password' });
     }
   };
 

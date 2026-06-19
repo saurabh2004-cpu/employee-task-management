@@ -24,26 +24,42 @@ export interface EmployeeCalendarDay {
   segments: CalendarSegment[];
 }
 
-export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDay[]> => {
-  const startOfDay = new Date(date);
-  startOfDay.setHours(0, 0, 0, 0);
+export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promise<EmployeeCalendarDay[]> => {
+  const startBoundary = new Date(startDate);
+  startBoundary.setHours(0, 0, 0, 0);
 
-  const endOfDay = new Date(date);
-  endOfDay.setHours(23, 59, 59, 999);
+  const endBoundary = new Date(endDate);
+  endBoundary.setHours(23, 59, 59, 999);
 
   // 1. Fetch all employees
   const employees = await User.find({ role: Roles.EMPLOYEE, isActive: true }).select('name').sort({ name: 1 });
 
   // 2. Fetch all punches for the day
   const punches = await Timepunch.find({
-    punchedAt: { $gte: startOfDay, $lte: endOfDay }
+    punchedAt: { $gte: startBoundary, $lte: endBoundary }
   }).sort({ userId: 1, punchedAt: 1 });
+
+  // 2.5 Fetch the last punch before startBoundary to handle overnight shifts
+  const previousPunches = await Timepunch.aggregate([
+    { $match: { punchedAt: { $lt: startBoundary } } },
+    { $sort: { punchedAt: -1 } },
+    {
+      $group: {
+        _id: "$userId",
+        doc: { $first: "$$ROOT" }
+      }
+    }
+  ]);
+  const prevPunchMap = new Map();
+  previousPunches.forEach(p => {
+    prevPunchMap.set(p._id.toString(), p.doc);
+  });
 
   // 3. Fetch Job Logs for the day (Populated with Job info)
   const jobLogs = await JobTimeLog.find({
-    startedAt: { $lte: endOfDay },
+    startedAt: { $lte: endBoundary },
     $or: [
-      { endedAt: { $gte: startOfDay } },
+      { endedAt: { $gte: startBoundary } },
       { endedAt: { $exists: false } },
       { endedAt: null }
     ]
@@ -51,9 +67,9 @@ export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDa
 
   // 4. Fetch Task Logs for the day (Populated with Task info)
   const taskLogs = await TaskTimeLog.find({
-    startedAt: { $lte: endOfDay },
+    startedAt: { $lte: endBoundary },
     $or: [
-      { endedAt: { $gte: startOfDay } },
+      { endedAt: { $gte: startBoundary } },
       { endedAt: { $exists: false } },
       { endedAt: null }
     ]
@@ -64,9 +80,21 @@ export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDa
   for (const employee of employees) {
     const employeeIdStr = employee._id.toString();
 
-    const employeePunches = punches.filter(p => p.userId.toString() === employeeIdStr);
+    const rawPunches = punches.filter(p => p.userId.toString() === employeeIdStr);
     const employeeJobLogs = jobLogs.filter(jl => jl.userId.toString() === employeeIdStr);
     const employeeTaskLogs = taskLogs.filter(tl => tl.userId.toString() === employeeIdStr);
+
+    const prevPunch = prevPunchMap.get(employeeIdStr);
+    const employeePunches = [];
+    
+    // If they were punched in prior to the boundary, insert a pseudo-punch at startBoundary
+    if (prevPunch && prevPunch.punchType !== PunchType.OUT) {
+      employeePunches.push({
+        ...prevPunch,
+        punchedAt: startBoundary
+      });
+    }
+    employeePunches.push(...rawPunches);
 
     const segments: CalendarSegment[] = [];
 
@@ -104,6 +132,9 @@ export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDa
           const tStart = Math.max(task.startedAt.getTime(), workCursor);
           const tEnd = task.endedAt ? Math.min(task.endedAt.getTime(), workEnd) : workEnd;
 
+          // Prevent negative or zero-duration segments if tasks overlap chaotically
+          if (tStart >= tEnd) continue;
+
           // If there's a gap before the task, it's just "work" (Standby)
           if (tStart > workCursor) {
             segments.push({
@@ -123,7 +154,7 @@ export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDa
             isNestedTask: true,
           });
 
-          workCursor = tEnd;
+          workCursor = Math.max(workCursor, tEnd);
         }
 
         // Remaining gap after tasks
@@ -163,4 +194,47 @@ export const getCalendarDayView = async (date: Date): Promise<EmployeeCalendarDa
   }
 
   return result;
+};
+
+export const generateICS = async (employeeId: string, startDate: Date, endDate: Date): Promise<string> => {
+  const timelineData = await getCalendarTimeline(startDate, endDate);
+  const employeeData = timelineData.find(e => e.employeeId === employeeId);
+  
+  if (!employeeData) {
+    throw new Error('Employee not found or no data available for this range');
+  }
+
+  const formatDate = (date: Date) => {
+    return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  };
+
+  const nowString = formatDate(new Date());
+  
+  let icsString = `BEGIN:VCALENDAR\r\n`;
+  icsString += `VERSION:2.0\r\n`;
+  icsString += `PRODID:-//Employee Time Log//EN\r\n`;
+  icsString += `CALSCALE:GREGORIAN\r\n`;
+  icsString += `METHOD:PUBLISH\r\n`;
+
+  for (const segment of employeeData.segments) {
+    if (segment.type === 'work') {
+      const startStr = formatDate(new Date(segment.startTime));
+      const endStr = formatDate(new Date(segment.endTime || new Date()));
+      
+      const summary = segment.taskName ? `Task: ${segment.taskName}` : `Standby Work Segment`;
+      const description = segment.jobNumber ? `Working on Job ${segment.jobNumber}` : `No specific job allocated.`;
+      
+      icsString += `BEGIN:VEVENT\r\n`;
+      icsString += `UID:${startStr}-${segment.taskId || 'standby'}@company.com\r\n`;
+      icsString += `DTSTAMP:${nowString}\r\n`;
+      icsString += `DTSTART:${startStr}\r\n`;
+      icsString += `DTEND:${endStr}\r\n`;
+      icsString += `SUMMARY:${summary}\r\n`;
+      icsString += `DESCRIPTION:${description}\r\n`;
+      icsString += `END:VEVENT\r\n`;
+    }
+  }
+
+  icsString += `END:VCALENDAR\r\n`;
+  return icsString;
 };

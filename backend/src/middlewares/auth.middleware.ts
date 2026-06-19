@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { User, type IUser } from '../models/user.model.js';
+import { isTokenBlacklisted } from '../services/redis.service.js';
 
 interface JwtPayload {
   userId: string;
@@ -21,6 +22,12 @@ export const verifyJWT = async (req: Request, res: Response, next: NextFunction)
 
     if (!token) {
       res.status(401).json({ success: false, message: 'Unauthorized request' });
+      return;
+    }
+
+    const blacklisted = await isTokenBlacklisted(token);
+    if (blacklisted) {
+      res.status(401).json({ success: false, message: 'Token has been revoked' });
       return;
     }
 

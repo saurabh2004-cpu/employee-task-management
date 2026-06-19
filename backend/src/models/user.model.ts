@@ -12,6 +12,14 @@ export interface IUser extends Document {
   passwordHash: string;
   role: Roles;
   isActive: boolean;
+  resetOtp?: string | null;
+  resetOtpExpiresAt?: Date | null;
+  resetOtpVerified?: boolean;
+  resetOtpRetries?: number;
+  suspendedWork?: {
+    jobId: mongoose.Types.ObjectId;
+    taskId: mongoose.Types.ObjectId;
+  } | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +59,26 @@ const userSchema = new Schema<IUser>(
       type: Boolean,
       default: true
     },
+    resetOtp: {
+      type: String,
+      default: null
+    },
+    resetOtpExpiresAt: {
+      type: Date,
+      default: null
+    },
+    resetOtpVerified: {
+      type: Boolean,
+      default: false
+    },
+    resetOtpRetries: { 
+      type: Number,
+      default: 0
+    },
+    suspendedWork: {
+      jobId: { type: Schema.Types.ObjectId, ref: 'Job' },
+      taskId: { type: Schema.Types.ObjectId, ref: 'TaskLibrary' }
+    }
   },
   { timestamps: true }
 );

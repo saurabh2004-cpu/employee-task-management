@@ -38,4 +38,7 @@ const jobTimeLogSchema = new Schema<IJobTimeLog>(
   { timestamps: true }
 );
 
+jobTimeLogSchema.index({ startedAt: -1, endedAt: -1 });
+jobTimeLogSchema.index({ userId: 1, startedAt: -1 });
+
 export const JobTimeLog = mongoose.model<IJobTimeLog>('JobTimeLog', jobTimeLogSchema);

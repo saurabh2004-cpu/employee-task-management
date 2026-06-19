@@ -3,9 +3,11 @@ import type { required } from 'zod/v4/mini';
 
 export interface IJob extends Document {
   jobNumber: string;
-  trailerBrand: TrailerBrand;
+  customerName?: string;
+  customerNumber?: string;
+  trailerBrand: string;
   trailerSerial: string;
-  category: 'internal_pdi' | 'customer_repair' | 'warranty' | 'garage_maintenance';
+  category: string;
   status: 'active' | 'completed' | 'deleted';
   tasks: mongoose.Types.ObjectId[] | any[];
   createdBy: mongoose.Types.ObjectId;
@@ -16,19 +18,7 @@ export interface IJob extends Document {
   updatedAt: Date;
 }
 
-enum TrailerBrand {
-  THIBAULT = 'Thibault',
-  CROSS = 'Cross ',
-  COUNTRY = 'Country',
-  COBRA = 'Cobra',
-}
 
-export enum Categories {
-  INTERNAL_PDI = 'internal_pdi',
-  CUSTOMER_REPAIR = 'customer_repair',
-  WARRANTY = 'warranty',
-  GARAGE_MAINTENANCE = 'garage_maintenance',
-}
 
 enum Statuses {
   ACTIVE = 'active',
@@ -44,10 +34,15 @@ const jobSchema = new Schema<IJob>(
       unique: true,
       index: true
     },
+    customerName: {
+      type: String,
+    },
+    customerNumber: {
+      type: String,
+    },
     trailerBrand: {
       type: String,
-      required: true,
-      enum: TrailerBrand
+      required: true
     },
     trailerSerial: {
       type: String,
@@ -56,7 +51,6 @@ const jobSchema = new Schema<IJob>(
     },
     category: {
       type: String,
-      enum: Categories,
       required: true
     },
     status: {
