@@ -6,6 +6,18 @@ export interface IJobTimeLog extends Document {
   startedAt: Date;
   endedAt?: Date;
   durationMinutes?: number;
+  editedStartedAt?: Date | undefined;
+  editedEndedAt?: Date | undefined;
+  editedDurationMinutes?: number | undefined;
+  isEdited: boolean;
+  editHistory?: Array<{
+    editedStartedAt: Date;
+    editedEndedAt: Date;
+    editedDurationMinutes: number;
+    editedBy: mongoose.Types.ObjectId;
+    editedAt: Date;
+    editReason: string;
+  }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -34,6 +46,27 @@ const jobTimeLogSchema = new Schema<IJobTimeLog>(
     durationMinutes: {
       type: Number
     },
+    editedStartedAt: {
+      type: Date
+    },
+    editedEndedAt: {
+      type: Date
+    },
+    editedDurationMinutes: {
+      type: Number
+    },
+    isEdited: {
+      type: Boolean,
+      default: false
+    },
+    editHistory: [{
+      editedStartedAt: { type: Date, required: true },
+      editedEndedAt: { type: Date, required: true },
+      editedDurationMinutes: { type: Number, required: true },
+      editedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+      editedAt: { type: Date, default: Date.now },
+      editReason: { type: String, required: true }
+    }]
   },
   { timestamps: true }
 );

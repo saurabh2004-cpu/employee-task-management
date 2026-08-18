@@ -1,15 +1,19 @@
 import PDFDocument from 'pdfkit';
 import type { Response } from 'express';
 import { Job } from '../models/job.model.js';
+import { JobTasks } from '../models/jobTasks.model.js';
 
 export const generateWorkOrderPDF = async (jobId: string, res: Response) => {
   try {
-    const job = await Job.findById(jobId).populate('createdBy', 'name').populate('tasks');
+    const job = await Job.findById(jobId).populate('createdBy', 'name');
 
     if (!job) {
       res.status(404).send('Job not found');
       return;
     }
+
+    const jobTasksDoc = await JobTasks.findOne({ jobId }).populate('tasks.taskId');
+    const tasks = (jobTasksDoc?.tasks || []).map((t: any) => t.taskId).filter(Boolean);
 
     const doc = new PDFDocument({ margin: 50 });
 
@@ -34,7 +38,7 @@ export const generateWorkOrderPDF = async (jobId: string, res: Response) => {
     doc.fontSize(14).text('Tasks:', { underline: true });
     doc.moveDown(0.5);
 
-    job.tasks.forEach((task: any, i) => {
+    tasks.forEach((task: any, i: number) => {
       doc.fontSize(12).text(`[   ] ${i + 1}. ${task.name} (Est: ${task.estimatedMinutes || 'N/A'} mins)`);
     });
 

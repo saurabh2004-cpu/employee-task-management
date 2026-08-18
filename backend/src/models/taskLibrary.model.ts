@@ -2,7 +2,6 @@ import mongoose, { Schema, Document } from 'mongoose';
 
 
 export interface ITaskLibrary extends Document {
-  employees: mongoose.Types.ObjectId[];
   name: string;
   category: string;
   estimatedMinutes?: number;
@@ -14,13 +13,7 @@ export interface ITaskLibrary extends Document {
 
 const taskLibrarySchema = new Schema<ITaskLibrary>(
   {
-    employees: [{
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true
-    }],
-    name: { 
+    name: {
       type: String,
       required: true
     },

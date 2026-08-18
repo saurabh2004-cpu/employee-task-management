@@ -1,21 +1,29 @@
 import type { Request, Response } from 'express';
-import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
 import { Job } from '../models/job.model.js';
+import { JobTasks } from '../models/jobTasks.model.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
 import { AuditLog } from '../models/auditLog.model.js';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
+import { isEmployeeRole } from '../models/user.model.js';
+import { getFullImageUrl } from '../utils/image.utils.js';
 import { z } from 'zod';
-import { create } from 'domain';
+import mongoose from 'mongoose';
 
 export const createJobSchema = z.object({
   body: z.object({
+    jobDescription: z.string().min(1, 'Job description is required'),
     trailerBrand: z.string().min(1),
     trailerSerial: z.string().min(1),
     customerName: z.string().optional(),
     customerNumber: z.string().optional(),
     category: z.string().min(1),
     taskLibraryIds: z.array(z.string()).optional(),
+    tasks: z.array(z.object({
+      taskId: z.string().min(1),
+      employeeId: z.string().min(1),
+      status: z.string().optional()
+    })).optional(),
     newTasks: z.array(z.object({
       name: z.string().min(1),
       category: z.string().min(1).optional(),
@@ -36,12 +44,18 @@ export const updateJobStatusSchema = z.object({
 
 export const updateJobSchema = z.object({
   body: z.object({
+    jobDescription: z.string().optional(),
     trailerBrand: z.string().optional(),
     trailerSerial: z.string().optional(),
     customerName: z.string().optional(),
     customerNumber: z.string().optional(),
     category: z.string().min(1).optional(),
     taskLibraryIds: z.array(z.string()).optional(),
+    tasks: z.array(z.object({
+      taskId: z.string().min(1),
+      employeeId: z.string().min(1),
+      status: z.string().optional()
+    })).optional(),
     newTasks: z.array(z.object({
       name: z.string().min(1),
       category: z.string().min(1).optional(),
@@ -53,55 +67,92 @@ export const updateJobSchema = z.object({
   }),
 });
 
-
 export const createJob = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, newTasks } = req.body;
-
-    let finalTaskIds: string[] = taskLibraryIds || [];
-
-    if (taskLibraryIds && taskLibraryIds.length > 0) {
-      const taskLibraryItems = await TaskLibrary.find({ _id: { $in: taskLibraryIds } });
-      if (taskLibraryItems.length !== taskLibraryIds.length) {
-        res.status(400).json({ success: false, message: 'Some tasks were not found in the library' });
-        return;
-      }
-    }
-
-    if (newTasks && newTasks.length > 0) {
-      const createdTasks = await TaskLibrary.insertMany(
-        newTasks.map((t: any) => ({
-          name: t.name,
-          category: t.category || category,
-          estimatedMinutes: t.estimatedMinutes || 0,
-          displayOrder: t.displayOrder || 0,
-          isActive: t.isActive !== undefined ? t.isActive : true,
-          employees: t.employees || []
-        }))
-      );
-      finalTaskIds = [...finalTaskIds, ...createdTasks.map(t => t._id.toString())];
-    }
+    const { jobDescription, trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, tasks, newTasks } = req.body;
 
     if (!req.user?._id) {
       res.status(401).json({ success: false, message: 'Unauthorized' });
       return;
     }
 
-    // Generate a job number
+    // Build task items array for JobTasks document
+    let taskItems: { taskId: any; employeeId: any; status: string }[] = [];
+
+    if (tasks && Array.isArray(tasks) && tasks.length > 0) {
+      taskItems = tasks.map((t: any) => ({
+        taskId: new mongoose.Types.ObjectId(t.taskId),
+        employeeId: new mongoose.Types.ObjectId(t.employeeId),
+        status: t.status || 'pending',
+      }));
+    } else {
+      let libraryIds: string[] = taskLibraryIds || [];
+
+      // If newTasks are passed, insert into TaskLibrary template master
+      if (newTasks && newTasks.length > 0) {
+        const createdTasks = await TaskLibrary.insertMany(
+          newTasks.map((t: any) => ({
+            name: t.name,
+            category: t.category || category,
+            estimatedMinutes: t.estimatedMinutes || 0,
+            displayOrder: t.displayOrder || 0,
+            isActive: t.isActive !== undefined ? t.isActive : true,
+          }))
+        );
+        const createdIds = createdTasks.map((t: any) => t._id.toString());
+        libraryIds = [...libraryIds, ...createdIds];
+
+        // Map employees array from newTasks if provided
+        newTasks.forEach((t: any, idx: number) => {
+          const tId = createdIds[idx];
+          if (t.employees && Array.isArray(t.employees)) {
+            t.employees.forEach((empId: string) => {
+              taskItems.push({
+                taskId: new mongoose.Types.ObjectId(tId),
+                employeeId: new mongoose.Types.ObjectId(empId),
+                status: 'pending'
+              });
+            });
+          }
+        });
+      }
+
+      // For any libraryIds not yet in taskItems
+      if (libraryIds.length > 0) {
+        libraryIds.forEach((tId: string) => {
+          const exists = taskItems.some(ti => ti.taskId.toString() === tId);
+          if (!exists) {
+            taskItems.push({
+              taskId: new mongoose.Types.ObjectId(tId),
+              employeeId: req.user!._id as any,
+              status: 'pending'
+            });
+          }
+        });
+      }
+    }
+
+    // Generate job number
     const jobNumber = 'JOB-' + Date.now().toString().slice(-6);
 
     const job = await Job.create({
       jobNumber,
+      jobDescription,
       trailerBrand,
       trailerSerial,
       customerName,
       customerNumber,
       category,
-      tasks: finalTaskIds as any,
       createdBy: req.user._id,
     });
 
-    res.status(201).json({ success: true, job });
+    // Create runtime JobTasks document
+    const jobTasks = await JobTasks.create({
+      jobId: job._id,
+      tasks: taskItems,
+    });
+
+    res.status(201).json({ success: true, job, jobTasks });
   } catch (error: any) {
     if (error.code === 11000) {
       const field = Object.keys(error.keyPattern)[0];
@@ -158,7 +209,6 @@ export const updateJobStatus = async (req: Request, res: Response): Promise<void
       job.deletedAt = new Date();
       job.deletedReason = deletedReason;
 
-      // Audit log for deletion
       await AuditLog.create({
         action: 'JOB_DELETED',
         performedBy: req.user._id,
@@ -166,13 +216,14 @@ export const updateJobStatus = async (req: Request, res: Response): Promise<void
         targetCollection: 'jobs',
         reason: deletedReason,
       });
+
+      // Optionally delete JobTasks execution doc on hard delete/status delete
+      // await JobTasks.deleteOne({ jobId: job._id });
     } else if (status === 'active') {
-      // Clear out completion and deletion properties when restoring
       job.deletedAt = undefined as any;
       job.deletedReason = undefined as any;
       job.completedAt = undefined as any;
-      
-      // Audit log for restore
+
       if (previousStatus === 'deleted') {
         await AuditLog.create({
           action: 'JOB_RESTORED',
@@ -195,15 +246,17 @@ export const updateJobStatus = async (req: Request, res: Response): Promise<void
 export const getJobById = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const job = await Job.findById(id).populate('tasks');
-    
+    const job = await Job.findById(id);
+
     if (!job) {
       res.status(404).json({ success: false, message: 'Job not found' });
       return;
     }
 
-    const taskStatuses = await JobTaskStatus.find({ jobId: job._id });
-    const statusMap = new Map(taskStatuses.map(ts => [ts.taskId.toString(), ts.status]));
+    // Fetch JobTasks for this job
+    const jobTasksDoc = await JobTasks.findOne({ jobId: job._id })
+      .populate('tasks.taskId')
+      .populate('tasks.employeeId', 'name email role');
 
     const userId = req.user?._id;
     let employeeJobTime = 0;
@@ -230,11 +283,44 @@ export const getJobById = async (req: Request, res: Response): Promise<void> => 
 
     const jobObj = job.toObject() as any;
     jobObj.employeeJobTime = Math.round(employeeJobTime);
-    jobObj.tasks = jobObj.tasks.map((task: any) => ({
-      ...task,
-      status: statusMap.get(task._id.toString()) || 'pending',
-      employeeTaskTime: Math.round(taskTimeMap.get(task._id.toString()) || 0)
-    }));
+
+    // Map tasks from JobTasks for frontend compatibility
+    const populatedTasks: any[] = [];
+    if (jobTasksDoc && jobTasksDoc.tasks) {
+      jobTasksDoc.tasks.forEach((t: any) => {
+        const taskLib = t.taskId;
+        if (!taskLib) return;
+
+        const emp = t.employeeId;
+        const empIdStr = emp?._id ? emp._id.toString() : emp ? emp.toString() : '';
+
+        // If user is an employee, only return tasks assigned to this employee
+        if ((req.user?.isEmployee || isEmployeeRole(req.user?.role as string)) && userId) {
+          if (empIdStr !== userId.toString()) {
+            return;
+          }
+        }
+
+
+        populatedTasks.push({
+          _id: taskLib._id,
+          jobTaskId: t._id,
+          name: taskLib.name,
+          category: taskLib.category,
+          estimatedMinutes: taskLib.estimatedMinutes || 0,
+          displayOrder: taskLib.displayOrder || 0,
+          isActive: taskLib.isActive !== undefined ? taskLib.isActive : true,
+          status: t.status || 'pending',
+          taskImage: getFullImageUrl(req, t.taskImage),
+          employee: emp,
+          employees: empIdStr ? [empIdStr] : [],
+          employeeTaskTime: Math.round(taskTimeMap.get(taskLib._id.toString()) || 0)
+        });
+      });
+    }
+
+    jobObj.tasks = populatedTasks;
+    jobObj.jobTasks = jobTasksDoc;
 
     res.status(200).json({ success: true, job: jobObj });
   } catch (error) {
@@ -246,7 +332,7 @@ export const getJobById = async (req: Request, res: Response): Promise<void> => 
 export const updateJob = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, newTasks } = req.body;
+    const { jobDescription, trailerBrand, trailerSerial, customerName, customerNumber, category, taskLibraryIds, tasks, newTasks } = req.body;
 
     if (!req.user?._id) {
       res.status(401).json({ success: false, message: 'Unauthorized' });
@@ -264,36 +350,7 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    let finalTaskIds: string[] = [];
-
-    // Verify task IDs exist if passed
-    if (taskLibraryIds && taskLibraryIds.length > 0) {
-      const taskLibraryItems = await TaskLibrary.find({ _id: { $in: taskLibraryIds } });
-      if (taskLibraryItems.length !== taskLibraryIds.length) {
-        res.status(400).json({ success: false, message: 'Some tasks were not found in the library' });
-        return;
-      }
-      finalTaskIds = taskLibraryIds;
-    }
-
-    if (newTasks && newTasks.length > 0) {
-      const createdTasks = await TaskLibrary.insertMany(
-        newTasks.map((t: any) => ({
-          name: t.name,
-          category: t.category || category || job.category,
-          estimatedMinutes: t.estimatedMinutes || 0,
-          displayOrder: t.displayOrder || 0,
-          isActive: t.isActive !== undefined ? t.isActive : true,
-          employees: t.employees || []
-        }))
-      );
-      finalTaskIds = [...finalTaskIds, ...createdTasks.map(t => t._id.toString())];
-    }
-    
-    if (taskLibraryIds !== undefined || (newTasks && newTasks.length > 0)) {
-      job.tasks = finalTaskIds as any;
-    }
-
+    if (jobDescription !== undefined) job.jobDescription = jobDescription;
     if (trailerBrand !== undefined) job.trailerBrand = trailerBrand;
     if (trailerSerial !== undefined) job.trailerSerial = trailerSerial;
     if (customerName !== undefined) job.customerName = customerName;
@@ -301,7 +358,73 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
     if (category !== undefined) job.category = category;
 
     await job.save();
-    res.status(200).json({ success: true, job });
+
+    // Update JobTasks if task assignments passed
+    let jobTasks = await JobTasks.findOne({ jobId: job._id });
+    if (!jobTasks) {
+      jobTasks = new JobTasks({ jobId: job._id, tasks: [] });
+    }
+
+    if (tasks && Array.isArray(tasks)) {
+      jobTasks.tasks = tasks.map((t: any) => ({
+        taskId: new mongoose.Types.ObjectId(t.taskId),
+        employeeId: new mongoose.Types.ObjectId(t.employeeId),
+        status: t.status || 'pending',
+      }));
+      await jobTasks.save();
+    } else if (taskLibraryIds || newTasks) {
+      let finalTaskItems: any[] = jobTasks.tasks || [];
+
+      if (taskLibraryIds && Array.isArray(taskLibraryIds)) {
+        // Retain existing or append
+        taskLibraryIds.forEach((tId: string) => {
+          const exists = finalTaskItems.some((ti: any) => ti.taskId.toString() === tId);
+          if (!exists) {
+            finalTaskItems.push({
+              taskId: new mongoose.Types.ObjectId(tId),
+              employeeId: req.user!._id,
+              status: 'pending'
+            });
+          }
+        });
+      }
+
+      if (newTasks && newTasks.length > 0) {
+        const createdTasks = await TaskLibrary.insertMany(
+          newTasks.map((t: any) => ({
+            name: t.name,
+            category: t.category || category || job.category,
+            estimatedMinutes: t.estimatedMinutes || 0,
+            displayOrder: t.displayOrder || 0,
+            isActive: t.isActive !== undefined ? t.isActive : true,
+          }))
+        );
+
+        createdTasks.forEach((ct: any, idx: number) => {
+          const origTask = newTasks[idx];
+          if (origTask?.employees && Array.isArray(origTask.employees)) {
+            origTask.employees.forEach((empId: string) => {
+              finalTaskItems.push({
+                taskId: ct._id,
+                employeeId: new mongoose.Types.ObjectId(empId),
+                status: 'pending'
+              });
+            });
+          } else {
+            finalTaskItems.push({
+              taskId: ct._id,
+              employeeId: req.user!._id,
+              status: 'pending'
+            });
+          }
+        });
+      }
+
+      jobTasks.tasks = finalTaskItems;
+      await jobTasks.save();
+    }
+
+    res.status(200).json({ success: true, job, jobTasks });
   } catch (error: any) {
     if (error.code === 11000) {
       const field = Object.keys(error.keyPattern)[0];
@@ -309,35 +432,31 @@ export const updateJob = async (req: Request, res: Response): Promise<void> => {
       return;
     }
     console.error('Error updating job:', error);
+    res.status(500).json({ success: false, message: 'Internal server error updating job' });
   }
 };
 
 export const getTaskEmployees = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id, taskId } = req.params;
-    
-    const job = await Job.findById(id);
-    if (!job) {
-      res.status(404).json({ success: false, message: 'Job not found' });
+
+    const filterObj: any = { jobId: id };
+    const jobTasksDoc = await JobTasks.findOne(filterObj).populate('tasks.employeeId', '-passwordHash');
+    if (!jobTasksDoc) {
+      res.status(404).json({ success: false, message: 'Job tasks not found' });
       return;
     }
 
-    if (!job.tasks.includes(taskId as any)) {
+    const matchingTasks = jobTasksDoc.tasks.filter((t: any) => t.taskId.toString() === taskId);
+    if (matchingTasks.length === 0) {
       res.status(404).json({ success: false, message: 'Task not found in this job' });
       return;
     }
 
-    const task = await TaskLibrary.findById(taskId).populate({
-      path: 'employees',
-      select: '-passwordHash'
-    });
+    const task = await TaskLibrary.findById(taskId);
+    const employees = matchingTasks.map((t: any) => t.employeeId);
 
-    if (!task) {
-      res.status(404).json({ success: false, message: 'Task not found' });
-      return;
-    }
-
-    res.status(200).json({ success: true, task, employees: task.employees });
+    res.status(200).json({ success: true, task, employees });
   } catch (error) {
     console.error('Error fetching task employees:', error);
     res.status(500).json({ success: false, message: 'Internal server error fetching task employees' });
@@ -352,30 +471,40 @@ export const getMyJobs = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // 1. Find TaskLibraries assigned to this employee
-    const assignedTaskLibraries = await TaskLibrary.find({ employees: userId, isActive: true });
-    const taskLibraryIds = assignedTaskLibraries.map(t => t._id);
+    // Find JobTasks containing tasks assigned to this employee
+    const jobTasksDocs = await JobTasks.find({ 'tasks.employeeId': userId })
+      .populate({
+        path: 'jobId',
+        match: { status: { $in: ['active', 'completed'] } }
+      });
 
-    // 2. Find Jobs containing those TaskLibraries
-    const activeJobs = await Job.find({ status: { $in: ['active', 'completed'] }, tasks: { $in: taskLibraryIds } }).populate('tasks').sort({ createdAt: -1 });
+    const filteredJobs: any[] = [];
 
-    const filteredJobs = activeJobs.map(job => {
-      // Filter out tasks not assigned to this user if needed, or return the whole job.
-      const assignedTasks = job.tasks.filter((t: any) => 
-        t.employees && t.employees.some((empId: any) => empId.toString() === userId.toString())
+    jobTasksDocs.forEach((jt: any) => {
+      const job = jt.jobId;
+      if (!job) return;
+
+      const assignedTasks = jt.tasks.filter(
+        (t: any) => t.employeeId && t.employeeId.toString() === userId.toString()
       );
 
-      return {
+      filteredJobs.push({
         _id: job._id,
         jobNumber: job.jobNumber,
+        customerName: job.customerName,
+        customerNumber: job.customerNumber,
+        jobDescription: job.jobDescription,
         trailerBrand: job.trailerBrand,
         trailerSerial: job.trailerSerial,
         category: job.category,
         status: job.status,
         assignedTasksCount: assignedTasks.length,
         createdAt: job.createdAt
-      };
+      });
     });
+
+    // Sort by createdAt descending
+    filteredJobs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     res.status(200).json({ success: true, jobs: filteredJobs });
   } catch (error) {

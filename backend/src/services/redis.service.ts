@@ -45,7 +45,7 @@ export const updateEmployeeStatus = async (userId: string, payload: any) => {
   // Derive standardized status property
   if (payload.punchType === 'ready') {
     payload.status = payload.currentTask ? 'working_task' : 'standby';
-  } else if (['pause', 'meal', 'out'].includes(payload.punchType)) {
+  } else if (['pause', 'meal', 'out', 'other', 'domenica'].includes(payload.punchType)) {
     payload.status = payload.punchType;
   } else {
     payload.status = 'standby'; // Default fallback
@@ -125,6 +125,7 @@ export const syncEmployeeStatusWithMongo = async (userId: string) => {
     const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
     if (activeTask) {
       payload.currentTask = activeTask.taskId;
+      payload.currentJob = activeTask.jobId;
     }
   }
 
@@ -134,7 +135,8 @@ export const syncEmployeeStatusWithMongo = async (userId: string) => {
 
 export const syncAllStatusesWithMongo = async () => {
   console.log('Synchronizing Redis cache with MongoDB states...');
-  const employees = await User.find({ role: Roles.EMPLOYEE, isActive: true });
+  const empQuery: any = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
+  const employees = await User.find(empQuery);
   for (const emp of employees) {
     await syncEmployeeStatusWithMongo(emp._id.toString());
   }

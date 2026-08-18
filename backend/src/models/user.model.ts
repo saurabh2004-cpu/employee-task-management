@@ -2,7 +2,16 @@ import mongoose, { Schema, Document } from 'mongoose';
 import { number } from 'zod';
 
 
-export enum Roles { EMPLOYEE = 'employee', MANAGER = 'manager', ADMIN = 'admin' }
+export enum Roles {
+  EMPLOYEE_OFFICE = 'employee_office',
+  EMPLOYEE_GARAGE = 'employee_garage',
+  MANAGER = 'manager',
+  ADMIN = 'admin'
+}
+
+export const isEmployeeRole = (role: string): boolean => {
+  return role === Roles.EMPLOYEE_OFFICE || role === Roles.EMPLOYEE_GARAGE || role === 'employee';
+};
 
 export interface IUser extends Document {
   employeeNumber: string;
@@ -11,6 +20,7 @@ export interface IUser extends Document {
   phone: number;
   passwordHash: string;
   role: Roles;
+  isEmployee: boolean;
   isActive: boolean;
   resetOtp?: string | null;
   resetOtpExpiresAt?: Date | null;
@@ -55,6 +65,10 @@ const userSchema = new Schema<IUser>(
       enum: Roles,
       required: true
     },
+    isEmployee: {
+      type: Boolean,
+      default: false
+    },
     isActive: {
       type: Boolean,
       default: true
@@ -71,7 +85,7 @@ const userSchema = new Schema<IUser>(
       type: Boolean,
       default: false
     },
-    resetOtpRetries: { 
+    resetOtpRetries: {
       type: Number,
       default: 0
     },

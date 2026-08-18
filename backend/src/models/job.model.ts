@@ -1,15 +1,14 @@
 import mongoose, { Schema, Document } from 'mongoose';
-import type { required } from 'zod/v4/mini';
 
 export interface IJob extends Document {
   jobNumber: string;
+  jobDescription: string;
   customerName?: string;
   customerNumber?: string;
   trailerBrand: string;
   trailerSerial: string;
   category: string;
   status: 'active' | 'completed' | 'deleted';
-  tasks: mongoose.Types.ObjectId[] | any[];
   createdBy: mongoose.Types.ObjectId;
   completedAt?: Date;
   deletedAt?: Date;
@@ -33,6 +32,10 @@ const jobSchema = new Schema<IJob>(
       required: true,
       unique: true,
       index: true
+    },
+    jobDescription: {
+      type: String,
+      required: true
     },
     customerName: {
       type: String,
@@ -59,11 +62,6 @@ const jobSchema = new Schema<IJob>(
       default: 'active',
       index: true
     },
-    tasks: [{
-      type: mongoose.Schema.ObjectId,
-      ref: 'TaskLibrary',
-      required: true
-    }],
     createdBy: {
       type: Schema.Types.ObjectId,
       ref: 'User',

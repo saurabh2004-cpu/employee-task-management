@@ -7,9 +7,10 @@ import { TaskLibrary } from '../models/taskLibrary.model.js';
 import mongoose from 'mongoose';
 import PDFDocument from 'pdfkit';
 import { User } from '../models/user.model.js';
-import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
+import { JobTasks } from '../models/jobTasks.model.js';
 import { generateJobReportPDF } from '../services/pdfReportService.js';
 import { generateJobReportExcel } from '../services/excelReportService.js';
+import { getFullImageUrl } from '../utils/image.utils.js';
 
 export const getJobsReportList = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -25,8 +26,6 @@ export const getJobsReportList = async (req: Request, res: Response): Promise<vo
       const end = new Date(endDate as string);
       end.setHours(23, 59, 59, 999);
 
-      // We filter jobs that were created in this period, OR completed in this period, OR have time logs in this period
-      // For simplicity and performance, we'll match jobs created or completed in this period.
       match.$or = [
         { createdAt: { $gte: start, $lte: end } },
         { completedAt: { $gte: start, $lte: end } }
@@ -41,7 +40,6 @@ export const getJobsReportList = async (req: Request, res: Response): Promise<vo
       match.category = (category as string).toLowerCase().replace(' ', '_');
     }
 
-    // Aggregation pipeline to get jobs with computed metrics
     const jobsList = await Job.aggregate([
       { $match: match },
       {
@@ -63,8 +61,24 @@ export const getJobsReportList = async (req: Request, res: Response): Promise<vo
       {
         $addFields: {
           totalTasksCount: { $size: { $ifNull: ['$tasks', []] } },
-          totalJobTime: { $sum: '$jobLogs.durationMinutes' },
-          totalTaskTime: { $sum: '$taskLogs.durationMinutes' },
+          totalJobTime: {
+            $sum: {
+              $map: {
+                input: '$jobLogs',
+                as: 'log',
+                in: { $ifNull: ['$$log.editedDurationMinutes', '$$log.durationMinutes'] }
+              }
+            }
+          },
+          totalTaskTime: {
+            $sum: {
+              $map: {
+                input: '$taskLogs',
+                as: 'log',
+                in: { $ifNull: ['$$log.editedDurationMinutes', '$$log.durationMinutes'] }
+              }
+            }
+          },
           uniqueEmployees: {
             $setUnion: [
               { $map: { input: '$jobLogs', as: 'jl', in: '$$jl.userId' } },
@@ -119,7 +133,7 @@ export const getEmployeeReport = async (req: Request, res: Response): Promise<vo
       {
         $group: {
           _id: '$userId',
-          totalJobMinutes: { $sum: '$durationMinutes' },
+          totalJobMinutes: { $sum: { $ifNull: ['$editedDurationMinutes', '$durationMinutes'] } },
         }
       },
       {
@@ -133,9 +147,8 @@ export const getEmployeeReport = async (req: Request, res: Response): Promise<vo
       { $unwind: '$user' }
     ]);
 
-    const rawJobTimeLogs = await JobTimeLog.find(match).populate({ path: 'jobId', populate: { path: 'tasks' } });
+    const rawJobTimeLogs = await JobTimeLog.find(match).populate('jobId');
 
-    // Very simplified logic for total work time. Real app would calculate segments.
     const rawTimepunches = await Timepunch.aggregate([
       {
         $match: {
@@ -188,20 +201,36 @@ export const getEmployeeReport = async (req: Request, res: Response): Promise<vo
       return new Date(a.punchedAt).getTime() - new Date(b.punchedAt).getTime();
     });
 
-    const rawTaskLogs = await TaskTimeLog.find(match);
+    const rawTaskLogs = await TaskTimeLog.find(match)
+      .populate('taskId', 'name category estimatedMinutes')
+      .populate('jobId', 'jobNumber category');
 
-    const jobIds = [...new Set(rawJobTimeLogs.map(log => log.jobId._id.toString()))];
-    const taskStatuses = await JobTaskStatus.find({ jobId: { $in: jobIds } });
+    const jobIds = [...new Set(rawJobTimeLogs.filter(log => log.jobId).map(log => (log.jobId as any)._id.toString()))];
+    const taskStatusesDocs = await JobTasks.find({ jobId: { $in: jobIds } });
+
+    const taskStatuses = taskStatusesDocs.map(doc => {
+      const obj = doc.toObject() as any;
+      if (obj.tasks) {
+        obj.tasks = obj.tasks.map((t: any) => ({
+          ...t,
+          taskImage: getFullImageUrl(req, t.taskImage)
+        }));
+      }
+      return obj;
+    });
 
     res.status(200).json({ success: true, report: jobTimeLogsAgg, rawJobLogs: rawJobTimeLogs, rawTaskLogs, taskStatuses, timepunches });
   } catch (error) {
+    console.error('Error generating employee report:', error);
     res.status(500).json({ success: false, message: 'Internal server error generating employee report' });
   }
 };
 
-export const getJobReportData = async (jobId: string, startDateStr?: string, endDateStr?: string) => {
-  const job = await Job.findById(jobId).populate('tasks');
+export const getJobReportData = async (req: Request, jobId: string, startDateStr?: string, endDateStr?: string) => {
+  const job = await Job.findById(jobId);
   if (!job) return null;
+
+  const jobTasksDoc = await JobTasks.findOne({ jobId }).populate('tasks.taskId');
 
   let dateMatch = {};
   if (startDateStr && endDateStr) {
@@ -220,7 +249,7 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     {
       $group: {
         _id: '$userId',
-        totalJobTime: { $sum: '$durationMinutes' },
+        totalJobTime: { $sum: { $ifNull: ['$editedDurationMinutes', '$durationMinutes'] } },
         logs: { $push: '$$ROOT' }
       }
     }
@@ -232,7 +261,7 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     {
       $group: {
         _id: { userId: '$userId', taskId: '$taskId' },
-        totalTaskTime: { $sum: '$durationMinutes' },
+        totalTaskTime: { $sum: { $ifNull: ['$editedDurationMinutes', '$durationMinutes'] } },
         logs: { $push: '$$ROOT' }
       }
     }
@@ -245,9 +274,10 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     let jobStart = null;
     let jobEnd = null;
     for (const rawLog of log.logs) {
-      if (!jobStart || new Date(rawLog.startedAt) < jobStart) jobStart = new Date(rawLog.startedAt);
-      const endT = rawLog.endedAt ? new Date(rawLog.endedAt) : new Date();
-      if (!jobEnd || endT > jobEnd) jobEnd = endT;
+      const startedAtVal = rawLog.editedStartedAt ? new Date(rawLog.editedStartedAt) : new Date(rawLog.startedAt);
+      const endedAtVal = rawLog.editedEndedAt ? new Date(rawLog.editedEndedAt) : (rawLog.endedAt ? new Date(rawLog.endedAt) : new Date());
+      if (!jobStart || startedAtVal < jobStart) jobStart = startedAtVal;
+      if (!jobEnd || endedAtVal > jobEnd) jobEnd = endedAtVal;
     }
 
     employeeMap.set(log._id.toString(), {
@@ -285,11 +315,13 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
   }
 
   // Format Task Breakdown
-  const tasks = Array.isArray(job.tasks) ? job.tasks : [];
+  const taskItems = jobTasksDoc?.tasks || [];
   let completedTasksCount = 0;
   let totalEstimated = 0;
 
-  const taskBreakdown = tasks.map((task: any) => {
+  const taskBreakdown = taskItems.map((tItem: any) => {
+    const task = tItem.taskId;
+    if (!task) return null;
     const tId = task._id.toString();
     totalEstimated += (task.estimatedMinutes || 0);
 
@@ -298,7 +330,6 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     const assignedEmployees = new Set();
     const labor = [];
 
-    let hasEnded = false;
     let hasActive = false;
 
     for (const stl of specificTaskLogs) {
@@ -309,23 +340,24 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
       for (const rawLog of stl.logs) {
         labor.push({
           employeeName: uName,
-          startTime: rawLog.startedAt,
-          endTime: rawLog.endedAt,
-          duration: rawLog.durationMinutes
+          startTime: rawLog.editedStartedAt || rawLog.startedAt,
+          endTime: rawLog.editedEndedAt || rawLog.endedAt,
+          duration: rawLog.editedDurationMinutes !== undefined ? rawLog.editedDurationMinutes : rawLog.durationMinutes,
+          isEdited: rawLog.isEdited || false,
+          editHistory: rawLog.editHistory || [],
+          _id: rawLog._id
         });
-        if (rawLog.endedAt) {
-          hasEnded = true;
-        } else {
+        if (!rawLog.endedAt) {
           hasActive = true;
         }
       }
     }
 
-    let taskStatus = 'pending';
-    if (hasActive) {
-      taskStatus = 'active';
-    } else if (hasEnded) {
+    let taskStatus = tItem.status || 'pending';
+    if (job.status === 'completed') {
       taskStatus = 'completed';
+    } else if (hasActive) {
+      taskStatus = 'active';
     }
 
     if (taskStatus === 'completed') {
@@ -343,10 +375,11 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
       estimatedMinutes: task.estimatedMinutes || 0,
       actualMinutes: actualMins,
       status: taskStatus,
+      taskImage: getFullImageUrl(req, tItem.taskImage),
       assignedEmployees: Array.from(assignedEmployees),
       labor: labor.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())
     };
-  });
+  }).filter(Boolean);
 
   let overallJobTime = 0;
   let overallTaskTime = 0;
@@ -370,7 +403,6 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     emp.contributionPercent = totalEmployeeCompletedTasks > 0 ? ((emp.completedTasks.length / totalEmployeeCompletedTasks) * 100).toFixed(1) : 0;
   });
 
-  // Calculate Pause, Meal, and Standby time for the job window
   const activeUserIds = Array.from(employeeMap.keys()).map(id => new mongoose.Types.ObjectId(id));
   if (activeUserIds.length > 0) {
     const allPunches = await Timepunch.find({ userId: { $in: activeUserIds } }).sort({ userId: 1, punchedAt: 1 });
@@ -395,12 +427,12 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
         const startPunch = punches[i];
         let endPunchDate = new Date();
         if (i < punches.length - 1) {
-          endPunchDate = new Date(punches[i+1].punchedAt);
+          endPunchDate = new Date(punches[i+1].editedPunchedAt || punches[i+1].punchedAt);
         } else if (startPunch.punchType === 'out') {
-          endPunchDate = new Date(startPunch.punchedAt);
+          endPunchDate = new Date(startPunch.editedPunchedAt || startPunch.punchedAt);
         }
 
-        let pStart = new Date(startPunch.punchedAt);
+        let pStart = new Date(startPunch.editedPunchedAt || startPunch.punchedAt);
         let pEnd = new Date(endPunchDate);
 
         if (pEnd < emp.jobStart || pStart > emp.jobEnd) continue;
@@ -422,13 +454,11 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
       emp.pauseTime = Math.round(currentPause);
       emp.mealTime = Math.round(currentMeal);
 
-      // Standby time calculation
-      // Find all time spent on ANY job by this user during their job window
       const userJobLogs = allJobLogs.filter(jl => jl.userId.toString() === emp.userId);
       let anyJobMinutesInWindow = 0;
       userJobLogs.forEach(jl => {
-        let jlStart = new Date(jl.startedAt);
-        let jlEnd = jl.endedAt ? new Date(jl.endedAt) : new Date();
+        let jlStart = jl.editedStartedAt ? new Date(jl.editedStartedAt) : new Date(jl.startedAt);
+        let jlEnd = jl.editedEndedAt ? new Date(jl.editedEndedAt) : (jl.endedAt ? new Date(jl.endedAt) : new Date());
 
         if (jlEnd > emp.jobStart && jlStart < emp.jobEnd) {
           if (jlStart < emp.jobStart) jlStart = emp.jobStart;
@@ -452,9 +482,9 @@ export const getJobReportData = async (jobId: string, startDateStr?: string, end
     totalJobTime: overallJobTime,
     totalTaskTime: overallTaskTime,
     totalEmployees: employeeBreakdown.length,
-    totalTasks: tasks.length,
+    totalTasks: taskBreakdown.length,
     completedTasks: completedTasksCount,
-    averageTaskDuration: tasks.length > 0 ? Math.round(overallTaskTime / tasks.length) : 0,
+    averageTaskDuration: taskBreakdown.length > 0 ? Math.round(overallTaskTime / taskBreakdown.length) : 0,
     jobEfficiency: efficiency(overallTaskTime)
   };
 
@@ -466,7 +496,7 @@ export const getJobReport = async (req: Request, res: Response): Promise<void> =
     const { jobId } = req.params;
     const { startDate, endDate } = req.query;
     
-    const data = await getJobReportData(jobId as string, startDate as string, endDate as string);
+    const data = await getJobReportData(req, jobId as string, startDate as string, endDate as string);
     if (!data) {
       res.status(404).json({ success: false, message: 'Job not found' });
       return;
@@ -483,7 +513,7 @@ export const exportJobReportPDF = async (req: Request, res: Response): Promise<v
     const { jobId } = req.params;
     const { startDate, endDate } = req.query;
 
-    const data = await getJobReportData(jobId as string, startDate as string, endDate as string);
+    const data = await getJobReportData(req, jobId as string, startDate as string, endDate as string);
     if (!data) {
       res.status(404).json({ success: false, message: 'Job not found' });
       return;
@@ -513,7 +543,7 @@ export const exportJobReportExcel = async (req: Request, res: Response): Promise
     const { jobId } = req.params;
     const { startDate, endDate } = req.query;
 
-    const data = await getJobReportData(jobId as string, startDate as string, endDate as string);
+    const data = await getJobReportData(req, jobId as string, startDate as string, endDate as string);
     if (!data) {
       res.status(404).json({ success: false, message: 'Job not found' });
       return;

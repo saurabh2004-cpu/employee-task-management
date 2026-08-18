@@ -19,7 +19,7 @@ const handlePunch = async (req: Request, res: Response, punchType: PunchType) =>
     // End active TaskTimeLog if punching anything other than READY
     // Wait, technically if punching READY, we also might need to end active things if they were left open? No, punch sequence handles it.
     // Actually, PAUSE, MEAL, OUT should suspend active tasks and jobs.
-    if (punchType === PunchType.PAUSE || punchType === PunchType.MEAL || punchType === PunchType.OUT) {
+    if (punchType === PunchType.PAUSE || punchType === PunchType.MEAL || punchType === PunchType.OUT || punchType === PunchType.OTHER || punchType === PunchType.DOMENICA) {
       const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
       if (activeTask) {
         // Save to suspendedWork before ending the task
@@ -52,7 +52,7 @@ const handlePunch = async (req: Request, res: Response, punchType: PunchType) =>
     const statusPayload = {
       punchType,
       readyAt: punchType === PunchType.READY ? punchedAt.toISOString() : null,
-      currentJob: null, // Cleared on PAUSE/MEAL/OUT. If READY, it's null until they pick a job.
+      currentJob: null, // Cleared on PAUSE/MEAL/OUT/OTHER/DOMENICA. If READY, it's null until they pick a job.
       currentTask: null,
       since: punchedAt.toISOString(),
     };
@@ -70,3 +70,104 @@ export const punchReady = async (req: Request, res: Response) => handlePunch(req
 export const punchPause = async (req: Request, res: Response) => handlePunch(req, res, PunchType.PAUSE);
 export const punchMeal = async (req: Request, res: Response) => handlePunch(req, res, PunchType.MEAL);
 export const punchOut = async (req: Request, res: Response) => handlePunch(req, res, PunchType.OUT);
+export const punchOther = async (req: Request, res: Response) => handlePunch(req, res, PunchType.OTHER);
+export const punchDomenica = async (req: Request, res: Response) => handlePunch(req, res, PunchType.DOMENICA);
+
+export const correctTimepunch = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { editedPunchedAt, editReason } = req.body;
+    const managerId = req.user?._id;
+
+    if (!managerId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    if (!editedPunchedAt || isNaN(Date.parse(editedPunchedAt))) {
+      res.status(400).json({ success: false, message: 'Invalid or missing editedPunchedAt date string' });
+      return;
+    }
+
+    if (!editReason || editReason.trim().length < 10) {
+      res.status(400).json({ success: false, message: 'Reason for correction is required and must be at least 10 characters long' });
+      return;
+    }
+
+    const timepunch = await Timepunch.findById(id);
+    if (!timepunch) {
+      res.status(404).json({ success: false, message: 'Timepunch not found' });
+      return;
+    }
+
+    if (!timepunch.editHistory) {
+      timepunch.editHistory = [];
+    }
+    timepunch.editHistory.push({
+      editedPunchedAt: new Date(editedPunchedAt),
+      editedBy: managerId as any,
+      editedAt: new Date(),
+      editReason
+    });
+
+    timepunch.editedPunchedAt = new Date(editedPunchedAt);
+    timepunch.isEdited = true;
+
+    await timepunch.save();
+
+    res.status(200).json({ success: true, timepunch });
+  } catch (error) {
+    console.error('Error correcting timepunch:', error);
+    res.status(500).json({ success: false, message: 'Internal server error correcting timepunch' });
+  }
+};
+
+export const revertTimepunch = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { editReason } = req.body;
+    const managerId = req.user?._id;
+
+    if (!managerId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    if (!editReason || editReason.trim().length < 10) {
+      res.status(400).json({ success: false, message: 'Reason for reverting is required and must be at least 10 characters long' });
+      return;
+    }
+
+    const timepunch = await Timepunch.findById(id);
+    if (!timepunch) {
+      res.status(404).json({ success: false, message: 'Timepunch not found' });
+      return;
+    }
+
+    if (!timepunch.isEdited) {
+      res.status(400).json({ success: false, message: 'Timepunch is not corrected' });
+      return;
+    }
+
+    if (!timepunch.editHistory) {
+      timepunch.editHistory = [];
+    }
+    timepunch.editHistory.push({
+      editedPunchedAt: timepunch.punchedAt,
+      editedBy: managerId as any,
+      editedAt: new Date(),
+      editReason: `Reverted to original: ${editReason}`
+    });
+
+    timepunch.editedPunchedAt = undefined;
+    timepunch.isEdited = false;
+
+    await timepunch.save();
+
+    res.status(200).json({ success: true, timepunch });
+  } catch (error) {
+    console.error('Error reverting timepunch:', error);
+    res.status(500).json({ success: false, message: 'Internal server error reverting timepunch' });
+  }
+};
+

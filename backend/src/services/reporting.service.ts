@@ -25,7 +25,8 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
   if (prevPunch && prevPunch.punchType !== PunchType.OUT) {
     punches.push({
       ...prevPunch.toObject(),
-      punchedAt: startOfDay
+      punchedAt: startOfDay,
+      editedPunchedAt: startOfDay
     } as any);
   }
   punches.push(...rawPunches);
@@ -41,7 +42,10 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
 
     if (!nextPunch || !currentPunch) break;
 
-    const duration = (nextPunch.punchedAt.getTime() - currentPunch.punchedAt.getTime()) / 60000;
+    const punchTime = currentPunch.editedPunchedAt ? new Date(currentPunch.editedPunchedAt) : new Date(currentPunch.punchedAt);
+    const nextPunchTime = nextPunch.editedPunchedAt ? new Date(nextPunch.editedPunchedAt) : new Date(nextPunch.punchedAt);
+
+    const duration = (nextPunchTime.getTime() - punchTime.getTime()) / 60000;
 
     if (currentPunch.punchType === PunchType.READY) {
       if ([PunchType.PAUSE, PunchType.MEAL, PunchType.OUT].includes(nextPunch.punchType as PunchType)) {
@@ -78,7 +82,8 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
       // Only count active duration up to right now if today is the queried date, 
       // or up to endOfDay if we are querying a past date.
       const endTime = now < endOfDay ? now : endOfDay;
-      const duration = (endTime.getTime() - lastPunch.punchedAt.getTime()) / 60000;
+      const punchTime = lastPunch.editedPunchedAt ? new Date(lastPunch.editedPunchedAt) : new Date(lastPunch.punchedAt);
+      const duration = (endTime.getTime() - punchTime.getTime()) / 60000;
 
       if (lastPunch.punchType === PunchType.READY) {
         workMinutes += duration;
@@ -93,12 +98,18 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
   // 3. Query JobTimeLog & TaskTimeLog for productive metrics
   const jobLogs = await JobTimeLog.find({
     userId: new mongoose.Types.ObjectId(userId),
-    startedAt: { $gte: startOfDay, $lte: endOfDay }
+    $or: [
+      { startedAt: { $gte: startOfDay, $lte: endOfDay } },
+      { editedStartedAt: { $gte: startOfDay, $lte: endOfDay } }
+    ]
   });
 
   const taskLogs = await TaskTimeLog.find({
     userId: new mongoose.Types.ObjectId(userId),
-    startedAt: { $gte: startOfDay, $lte: endOfDay }
+    $or: [
+      { startedAt: { $gte: startOfDay, $lte: endOfDay } },
+      { editedStartedAt: { $gte: startOfDay, $lte: endOfDay } }
+    ]
   });
 
   let productiveMinutes = 0;
@@ -108,22 +119,24 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
 
   jobLogs.forEach(log => {
     uniqueJobs.add(log.jobId.toString());
-    let duration = log.durationMinutes || 0;
-    if (!log.endedAt) {
+    let duration = log.editedDurationMinutes !== undefined ? log.editedDurationMinutes : (log.durationMinutes || 0);
+    if (!log.endedAt && !log.editedEndedAt) {
       const now = new Date();
       const endTime = now < endOfDay ? now : endOfDay;
-      duration = (endTime.getTime() - log.startedAt.getTime()) / 60000;
+      const startVal = log.editedStartedAt ? new Date(log.editedStartedAt) : new Date(log.startedAt);
+      duration = (endTime.getTime() - startVal.getTime()) / 60000;
     }
     productiveMinutes += duration;
   });
 
   taskLogs.forEach(log => {
     uniqueTasks.add(log.taskId.toString());
-    let duration = log.durationMinutes || 0;
-    if (!log.endedAt) {
+    let duration = log.editedDurationMinutes !== undefined ? log.editedDurationMinutes : (log.durationMinutes || 0);
+    if (!log.endedAt && !log.editedEndedAt) {
       const now = new Date();
       const endTime = now < endOfDay ? now : endOfDay;
-      duration = (endTime.getTime() - log.startedAt.getTime()) / 60000;
+      const startVal = log.editedStartedAt ? new Date(log.editedStartedAt) : new Date(log.startedAt);
+      duration = (endTime.getTime() - startVal.getTime()) / 60000;
     }
     taskMinutes += duration;
   });

@@ -7,6 +7,9 @@ import mongoSanitize from "express-mongo-sanitize";
 import xss from "xss";
 import rateLimit from "express-rate-limit";
 
+import dns from 'node:dns';
+dns.setServers(['8.8.8.8', '8.8.4.4']);
+
 import authRoutes from "./routes/auth.routes.js";
 import userRoutes from "./routes/user.routes.js";
 import taskLibraryRoutes from "./routes/taskLibrary.routes.js";
@@ -18,22 +21,24 @@ import taskTimeLogRoutes from "./routes/taskTimeLog.routes.js";
 import calendarRoutes from "./routes/calendar.routes.js";
 import trailerBrandRoutes from "./routes/trailerBrand.routes.js";
 import categoryRoutes from "./routes/category.routes.js";
+import jobTasksRoutes from "./routes/jobTasks.routes.js";
 
 dotenv.config();
 
 export const app = express();
 
 // const allowedOrigins = process.env.CORS_ORIGINS?.split(",").map((origin) => origin.trim()) || ["*"];
-const allowedOrigins = ["http://localhost:5173", "https://springgreen-nightingale-322452.hostingersite.com"];
+const allowedOrigins = ["http://localhost:5174", "https://springgreen-nightingale-322452.hostingersite.com"];
 
 app.use(cors({
     origin: allowedOrigins,
-    credentials: true
+    credentials: true 
 }));
 
 app.use(express.json());
 app.use(cookieParser());
 app.use("/public", express.static(path.join(process.cwd(), "public")));
+app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 
 // Data sanitization against NoSQL query injection
 app.use((req, res, next) => {
@@ -65,9 +70,9 @@ app.use((req, res, next) => {
 
 // Rate Limiting
 const limiter = rateLimit({
-  max: 100, // 100 requests per window
-  windowMs: 60 * 1000, // 1 minute
-  message: { success: false, message: 'Too many requests from this IP, please try again in a minute' }
+    max: 100, // 100 requests per window
+    windowMs: 60 * 1000, // 1 minute
+    message: { success: false, message: 'Too many requests from this IP, please try again in a minute' }
 });
 app.use('/api', limiter);
 
@@ -76,6 +81,7 @@ app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/task-library', taskLibraryRoutes);
 app.use('/api/v1/jobs', jobRoutes);
+app.use('/api/v1/job-tasks', jobTasksRoutes);
 app.use('/api/v1/timepunches', timepunchRoutes);
 app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/job-time-logs', jobTimeLogRoutes);

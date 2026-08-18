@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { User } from '../models/user.model.js';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
-import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
+import { JobTasks } from '../models/jobTasks.model.js';
 import { updateEmployeeStatus, getEmployeeStatus } from '../services/redis.service.js';
 import { emitStatusUpdate } from '../socket/index.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
@@ -35,24 +35,24 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Verify user is assigned to this specific task
+    // Verify task definition
     const taskDef = await TaskLibrary.findById(taskId);
     if (!taskDef) {
       res.status(404).json({ success: false, message: 'Task definition not found' });
       return;
     }
-    
-    const isAssigned = taskDef.employees.some(empId => empId.toString() === userId.toString());
-    if (!isAssigned) {
-      res.status(403).json({ success: false, message: 'You are not assigned to execute this task' });
-      return;
-    }
 
-    // Check if task is already completed
-    const taskStatus = await JobTaskStatus.findOne({ jobId, taskId });
-    if (taskStatus && taskStatus.status === 'completed') {
-      res.status(400).json({ success: false, message: 'Cannot start a task that is already marked as completed.' });
-      return;
+    // Check JobTasks document
+    let jobTasksDoc = await JobTasks.findOne({ jobId });
+    if (jobTasksDoc) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => 
+        (t.taskId.toString() === taskId || t._id?.toString() === taskId) &&
+        t.employeeId?.toString() === userId.toString()
+      );
+      if (taskItem && taskItem.status === 'completed') {
+        res.status(400).json({ success: false, message: 'Cannot start a task that is already marked as completed.' });
+        return;
+      }
     }
 
     // Check if another task is running
@@ -71,16 +71,27 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
       startedAt,
     });
 
-    // Update or Create JobTaskStatus to 'in_progress'
-    await JobTaskStatus.findOneAndUpdate(
-      { jobId, taskId },
-      { $set: { status: 'in_progress' } },
-      { upsert: true, new: true }
-    );
+    // Update JobTasks status to 'in_progress' for this employee
+    if (jobTasksDoc) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => 
+        (t.taskId.toString() === taskId || t._id?.toString() === taskId) &&
+        t.employeeId?.toString() === userId.toString()
+      );
+      if (taskItem) {
+        taskItem.status = 'in_progress';
+        await jobTasksDoc.save();
+      }
+    } else {
+      await JobTasks.create({
+        jobId,
+        tasks: [{ taskId, employeeId: userId, status: 'in_progress' }]
+      });
+    }
 
     const currentStatus = await getEmployeeStatus(userId.toString()) || {};
     const statusPayload = {
       ...currentStatus,
+      currentJob: jobId,
       currentTask: taskId,
       since: startedAt.toISOString(),
     };
@@ -90,6 +101,7 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
 
     res.status(201).json({ success: true, taskTimeLog });
   } catch (error) {
+    console.error('Error starting task:', error);
     res.status(500).json({ success: false, message: 'Internal server error starting task' });
   }
 };
@@ -140,43 +152,37 @@ export const finishTask = async (req: Request, res: Response): Promise<void> => 
     const endedAt = new Date();
 
     const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
-    
+    let targetJobId = activeTask ? activeTask.jobId : req.body.jobId;
+    let targetTaskId = activeTask ? activeTask.taskId : req.body.taskId;
+
     if (activeTask) {
       activeTask.endedAt = endedAt;
       activeTask.durationMinutes = (endedAt.getTime() - activeTask.startedAt.getTime()) / 60000;
       await activeTask.save();
-      
-      // Update JobTaskStatus to 'completed'
-      await JobTaskStatus.findOneAndUpdate(
-        { jobId: activeTask.jobId, taskId: activeTask.taskId },
-        { 
-          $set: { 
-            status: 'completed',
-            completedBy: userId,
-            completedAt: endedAt
-          } 
-        },
-        { upsert: true }
+    }
+
+    if (!targetJobId || !targetTaskId) {
+      res.status(400).json({ success: false, message: 'No active task to finish, and jobId/taskId not provided.' });
+      return;
+    }
+
+    // Update JobTasks status to 'completed' for this employee
+    const jobTasksDoc = await JobTasks.findOne({ jobId: targetJobId });
+    if (jobTasksDoc) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => 
+        (t.taskId.toString() === targetTaskId.toString() || t._id?.toString() === targetTaskId.toString()) &&
+        (t.employeeId?.toString() === userId.toString() || req.user?.role === 'manager' || req.user?.role === 'admin')
       );
-    } else {
-      // If there's no active TaskTimeLog, they might have paused it and are now marking it complete
-      // We need jobId and taskId from the request body in this case
-      const { jobId, taskId } = req.body;
-      if (jobId && taskId) {
-        await JobTaskStatus.findOneAndUpdate(
-          { jobId, taskId },
-          { 
-            $set: { 
-              status: 'completed',
-              completedBy: userId,
-              completedAt: endedAt
-            } 
-          },
-          { upsert: true }
-        );
-      } else {
-        res.status(400).json({ success: false, message: 'No active task to finish, and jobId/taskId not provided.' });
-        return;
+      if (taskItem) {
+        if (!taskItem.taskImage) {
+          res.status(400).json({
+            success: false,
+            message: 'Please upload a completion image before finishing the task.'
+          });
+          return;
+        }
+        taskItem.status = 'completed';
+        await jobTasksDoc.save();
       }
     }
 
@@ -188,18 +194,10 @@ export const finishTask = async (req: Request, res: Response): Promise<void> => 
     };
 
     // Auto-close Job if all tasks are completed
-    let targetJobId = activeTask ? activeTask.jobId : req.body.jobId;
     if (targetJobId) {
       const parentJob = await Job.findById(targetJobId);
-      if (parentJob) {
-        const taskStatuses = await JobTaskStatus.find({ jobId: targetJobId });
-        const completedTaskIds = taskStatuses
-          .filter(ts => ts.status === 'completed')
-          .map(ts => ts.taskId.toString());
-
-        const allTasksCompleted = parentJob.tasks.every(tId => 
-          completedTaskIds.includes(tId.toString())
-        );
+      if (parentJob && jobTasksDoc) {
+        const allTasksCompleted = jobTasksDoc.tasks.length > 0 && jobTasksDoc.tasks.every((t: any) => t.status === 'completed');
 
         if (allTasksCompleted && parentJob.status !== 'completed') {
           // Close Master Job
@@ -226,6 +224,7 @@ export const finishTask = async (req: Request, res: Response): Promise<void> => 
 
     res.status(200).json({ success: true, message: 'Task marked as completed' });
   } catch (error) {
+    console.error('Error finishing task:', error);
     res.status(500).json({ success: false, message: 'Internal server error finishing task' });
   }
 };
@@ -265,11 +264,17 @@ export const resumeSuspendedWork = async (req: Request, res: Response): Promise<
       startedAt,
     });
 
-    await JobTaskStatus.findOneAndUpdate(
-      { jobId, taskId },
-      { $set: { status: 'in_progress' } },
-      { upsert: true, new: true }
-    );
+    const jobTasksDoc = await JobTasks.findOne({ jobId });
+    if (jobTasksDoc) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => 
+        (t.taskId.toString() === taskId.toString() || t._id?.toString() === taskId.toString()) &&
+        t.employeeId?.toString() === userId.toString()
+      );
+      if (taskItem) {
+        taskItem.status = 'in_progress';
+        await jobTasksDoc.save();
+      }
+    }
 
     const currentStatus = await getEmployeeStatus(userId.toString()) || {};
     const statusPayload = {
@@ -305,5 +310,126 @@ export const dismissSuspendedWork = async (req: Request, res: Response): Promise
     res.status(200).json({ success: true, message: 'Suspended work dismissed' });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Internal server error dismissing suspended work' });
+  }
+};
+
+export const correctTaskTimeLog = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { editedStartedAt, editedEndedAt, editReason } = req.body;
+    const managerId = req.user?._id;
+
+    if (!managerId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    if (!editedStartedAt || isNaN(Date.parse(editedStartedAt))) {
+      res.status(400).json({ success: false, message: 'Invalid or missing editedStartedAt date string' });
+      return;
+    }
+
+    if (!editedEndedAt || isNaN(Date.parse(editedEndedAt))) {
+      res.status(400).json({ success: false, message: 'Invalid or missing editedEndedAt date string' });
+      return;
+    }
+
+    const start = new Date(editedStartedAt);
+    const end = new Date(editedEndedAt);
+
+    if (start >= end) {
+      res.status(400).json({ success: false, message: 'Start time must be before end time' });
+      return;
+    }
+
+    if (!editReason || editReason.trim().length < 10) {
+      res.status(400).json({ success: false, message: 'Reason for correction is required and must be at least 10 characters long' });
+      return;
+    }
+
+    const log = await TaskTimeLog.findById(id);
+    if (!log) {
+      res.status(404).json({ success: false, message: 'Task time log not found' });
+      return;
+    }
+
+    const durationMinutes = (end.getTime() - start.getTime()) / 60000;
+
+    if (!log.editHistory) {
+      log.editHistory = [];
+    }
+    log.editHistory.push({
+      editedStartedAt: start,
+      editedEndedAt: end,
+      editedDurationMinutes: durationMinutes,
+      editedBy: managerId as any,
+      editedAt: new Date(),
+      editReason
+    });
+
+    log.editedStartedAt = start;
+    log.editedEndedAt = end;
+    log.editedDurationMinutes = durationMinutes;
+    log.isEdited = true;
+
+    await log.save();
+
+    res.status(200).json({ success: true, taskTimeLog: log });
+  } catch (error) {
+    console.error('Error correcting task time log:', error);
+    res.status(500).json({ success: false, message: 'Internal server error correcting task time log' });
+  }
+};
+
+export const revertTaskTimeLog = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { editReason } = req.body;
+    const managerId = req.user?._id;
+
+    if (!managerId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    if (!editReason || editReason.trim().length < 10) {
+      res.status(400).json({ success: false, message: 'Reason for reverting is required and must be at least 10 characters long' });
+      return;
+    }
+
+    const log = await TaskTimeLog.findById(id);
+    if (!log) {
+      res.status(404).json({ success: false, message: 'Task time log not found' });
+      return;
+    }
+
+    if (!log.isEdited) {
+      res.status(400).json({ success: false, message: 'Task time log is not corrected' });
+      return;
+    }
+
+    if (!log.editHistory) {
+      log.editHistory = [];
+    }
+    log.editHistory.push({
+      editedStartedAt: log.startedAt,
+      editedEndedAt: log.endedAt || log.startedAt,
+      editedDurationMinutes: log.durationMinutes || 0,
+      editedBy: managerId as any,
+      editedAt: new Date(),
+      editReason: `Reverted to original: ${editReason}`
+    });
+
+    log.editedStartedAt = undefined;
+    log.editedEndedAt = undefined;
+    log.editedDurationMinutes = undefined;
+    log.isEdited = false;
+
+    await log.save();
+
+    res.status(200).json({ success: true, taskTimeLog: log });
+  } catch (error) {
+    console.error('Error reverting task time log:', error);
+    res.status(500).json({ success: false, message: 'Internal server error reverting task time log' });
   }
 };

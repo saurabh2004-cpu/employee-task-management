@@ -59,7 +59,10 @@ export const requireRole = (roles: string[]) => {
       return;
     }
 
-    if (!roles.includes(req.user.role)) {
+    const hasRole = roles.includes(req.user.role);
+    const hasEmployeeAccess = roles.includes('employee') && Boolean(req.user.isEmployee);
+
+    if (!hasRole && !hasEmployeeAccess) {
       res.status(403).json({ success: false, message: `Forbidden: requires one of roles [${roles.join(', ')}]` });
       return;
     }

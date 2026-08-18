@@ -1,10 +1,10 @@
 import type { Request, Response } from 'express';
-import { User, Roles } from '../models/user.model.js';
+import { User, Roles, isEmployeeRole } from '../models/user.model.js';
 import bcrypt from 'bcryptjs';
 import { Timepunch } from '../models/timepunch.model.js';
 import { Job } from '../models/job.model.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
-import { JobTaskStatus } from '../models/jobTaskStatus.model.js';
+import { JobTasks } from '../models/jobTasks.model.js';
 import { calculateDailyPunchSummary } from '../services/reporting.service.js';
 import { getEmployeeStatus } from '../services/redis.service.js';
 import mongoose from 'mongoose';
@@ -20,6 +20,7 @@ export const createUserSchema = z.object({
     password: z.string().optional().nullable(),
     role: z.nativeEnum(Roles),
     employeeNumber: z.string().optional(),
+    isEmployee: z.boolean().optional(),
   }),
 });
 
@@ -30,13 +31,15 @@ export const updateUserSchema = z.object({
     phone: z.coerce.string().optional().nullable(),
     password: z.string().optional().nullable(),
     role: z.nativeEnum(Roles).optional(),
+    isEmployee: z.boolean().optional(),
     isActive: z.boolean().optional(),
   }),
 });
 
 export const createUser = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, email, phone, role, password, employeeNumber } = req.body;
+    const { name, email, phone, role, password, employeeNumber, isEmployee } = req.body;
+    const isEmp = isEmployee !== undefined ? isEmployee : isEmployeeRole(role);
 
     const existingUser = await User.findOne({ email: email.toLowerCase() });
     if (existingUser) {
@@ -47,12 +50,12 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
     const salt = await bcrypt.genSalt(10);
     let passwordHash = '';
 
-    if (password !== null && password.length > 0) {
+    if (password && typeof password === 'string' && password.trim().length > 0) {
       passwordHash = await bcrypt.hash(password, salt);
     }
 
     let newUser;
-    if (role === Roles.EMPLOYEE) {
+    if (isEmp || isEmployeeRole(role)) {
       let finalEmployeeNumber = employeeNumber;
       let retries = 3;
       let savedSuccessfully = false;
@@ -72,6 +75,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
             phone,
             passwordHash: passwordHash || empPasswordHash,
             role,
+            isEmployee: true,
           });
 
           await newUser.save();
@@ -95,24 +99,31 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
       }
 
       // Send Welcome Email
-      const welcomeBody = `Hello ${name},\n\nYour employee account has been created.\n\nEmployee Number:\n${finalEmployeeNumber}\n\nDefault Password:\n${finalEmployeeNumber}\n\nPlease login and change your password after first login.\n\nRegards,\nManagement Team`;
+      const passwordMsg = password ? password : finalEmployeeNumber;
+      const welcomeBody = `Hello ${name},\n\nYour account has been created.\n\nLogin Email:\n${email.toLowerCase()}\n\nPassword:\n${passwordMsg}\n\nPlease login to access your account.\n\nRegards,\nManagement Team`;
       
       try {
         await sendEmail({
           to: email.toLowerCase(),
-          subject: 'Your Employee Account Has Been Created',
+          subject: 'Your Account Has Been Created',
           text: welcomeBody
         });
       } catch (err) {
         console.error("Could not send welcome email:", err);
       }
     } else {
+      if (!passwordHash) {
+        res.status(400).json({ success: false, message: 'Password is required when creating a manager' });
+        return;
+      }
+
       newUser = await User.create({
         name,
         email: email.toLowerCase(),
         phone,
         passwordHash,
         role,
+        isEmployee: Boolean(isEmployee),
       });
     }
 
@@ -131,9 +142,29 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
 
 export const getUsers = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { role, isActive } = req.query;
+    const { role, isActive, isEmployee } = req.query;
     const filter: any = {};
-    if (role) filter.role = role;
+
+    if (isEmployee !== undefined && isEmployee !== '') {
+      if (isEmployee === 'true') {
+        filter.$or = [
+          { isEmployee: true },
+          { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }
+        ];
+      } else {
+        filter.isEmployee = false;
+      }
+    } else if (role) {
+      if (role === 'employee') {
+        filter.$or = [
+          { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } },
+          { isEmployee: true }
+        ];
+      } else {
+        filter.role = role;
+      }
+    }
+
     if (isActive !== undefined && isActive !== '') {
       filter.isActive = isActive === 'true';
     }
@@ -164,13 +195,14 @@ export const getUserById = async (req: Request, res: Response): Promise<void> =>
 export const updateUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, email, phone, role, password, isActive } = req.body;
+    const { name, email, phone, role, password, isActive, isEmployee } = req.body;
 
     const updateData: any = {};
     if (name) updateData.name = name;
     if (email) updateData.email = email.toLowerCase();
     if (phone !== undefined) updateData.phone = phone;
     if (role) updateData.role = role;
+    if (isEmployee !== undefined) updateData.isEmployee = isEmployee;
     if (isActive !== undefined) updateData.isActive = isActive;
 
     if (password) {
@@ -220,12 +252,10 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
 
     let validSuspendedWork = null;
     if (profile?.suspendedWork && profile.suspendedWork.jobId && profile.suspendedWork.taskId) {
-      const taskStatus = await JobTaskStatus.findOne({
-        jobId: profile.suspendedWork.jobId,
-        taskId: profile.suspendedWork.taskId
-      });
+      const jobTasksDoc = await JobTasks.findOne({ jobId: profile.suspendedWork.jobId });
+      const taskItem = jobTasksDoc?.tasks.find((t: any) => t.taskId.toString() === profile!.suspendedWork!.taskId.toString() || t._id?.toString() === profile!.suspendedWork!.taskId.toString());
 
-      if (taskStatus && taskStatus.status !== 'completed') {
+      if (taskItem && taskItem.status !== 'completed') {
         const sJob = await Job.findById(profile.suspendedWork.jobId).select('jobNumber');
         const sTask = await TaskLibrary.findById(profile.suspendedWork.taskId).select('name');
         

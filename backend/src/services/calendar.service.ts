@@ -6,12 +6,14 @@ import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { getEmployeeStatus } from './redis.service.js';
 
 export interface CalendarSegment {
-  type: 'work' | 'pause' | 'meal' | 'out' | 'absent';
+  type: 'work' | 'pause' | 'meal' | 'other' | 'domenica' | 'out' | 'absent';
   startTime: string;
   endTime: string | null; // null if currently active
   jobId?: string;
   jobNumber?: string;
   jobCategory?: string;
+  trailerBrand?: string;
+  customerName?: string;
   taskId?: string;
   taskName?: string;
   isNestedTask?: boolean;
@@ -20,6 +22,7 @@ export interface CalendarSegment {
 export interface EmployeeCalendarDay {
   employeeId: string;
   employeeName: string;
+  employeeNumber?: string;
   currentStatus?: any;
   segments: CalendarSegment[];
 }
@@ -32,7 +35,8 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
   endBoundary.setHours(23, 59, 59, 999);
 
   // 1. Fetch all employees
-  const employees = await User.find({ role: Roles.EMPLOYEE, isActive: true }).select('name').sort({ name: 1 });
+  const empQuery: any = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
+  const employees = await User.find(empQuery).select('name employeeNumber').sort({ name: 1 });
 
   // 2. Fetch all punches for the day
   const punches = await Timepunch.find({
@@ -63,9 +67,9 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
       { endedAt: { $exists: false } },
       { endedAt: null }
     ]
-  }).populate('jobId', 'jobNumber category');
+  }).populate('jobId', 'jobNumber category trailerBrand customerName');
 
-  // 4. Fetch Task Logs for the day (Populated with Task info)
+  // 4. Fetch Task Logs for the day (Populated with Task info and Job info)
   const taskLogs = await TaskTimeLog.find({
     startedAt: { $lte: endBoundary },
     $or: [
@@ -73,7 +77,9 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
       { endedAt: { $exists: false } },
       { endedAt: null }
     ]
-  }).populate('taskId', 'name');
+  })
+    .populate('taskId', 'name')
+    .populate('jobId', 'jobNumber category trailerBrand customerName');
 
   const result: EmployeeCalendarDay[] = [];
 
@@ -109,6 +115,8 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
       if (punch.punchType === PunchType.READY) type = 'work';
       else if (punch.punchType === PunchType.PAUSE) type = 'pause';
       else if (punch.punchType === PunchType.MEAL) type = 'meal';
+      else if (punch.punchType === PunchType.OTHER) type = 'other';
+      else if (punch.punchType === PunchType.DOMENICA) type = 'domenica';
       else type = 'out';
 
       const segmentStart = punch.punchedAt;
@@ -144,13 +152,24 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
             });
           }
 
+          const popJob = (task as any).jobId;
+          const jobNumber = popJob?.jobNumber || null;
+          const jobCategory = popJob?.category || null;
+          const trailerBrand = popJob?.trailerBrand || null;
+          const customerName = popJob?.customerName || null;
+
           // Push the FULL Task segment
           segments.push({
             type: 'work',
             startTime: new Date(tStart).toISOString(),
             endTime: (tEnd === workEnd && !task.endedAt) ? null : new Date(tEnd).toISOString(),
-            taskId: task.taskId._id.toString(),
-            taskName: (task.taskId as any).name,
+            taskId: (task.taskId as any)?._id?.toString() || task.taskId?.toString(),
+            taskName: (task.taskId as any)?.name || 'Task',
+            jobId: popJob?._id?.toString(),
+            jobNumber,
+            jobCategory,
+            trailerBrand,
+            customerName,
             isNestedTask: true,
           });
 
@@ -188,6 +207,7 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
     result.push({
       employeeId: employeeIdStr,
       employeeName: employee.name,
+      employeeNumber: (employee as any).employeeNumber || employeeIdStr,
       currentStatus,
       segments
     });
