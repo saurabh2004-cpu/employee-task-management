@@ -23,20 +23,28 @@ export interface EmployeeCalendarDay {
   employeeId: string;
   employeeName: string;
   employeeNumber?: string;
+  role?: string;
   currentStatus?: any;
   segments: CalendarSegment[];
 }
 
-export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promise<EmployeeCalendarDay[]> => {
+export const getCalendarTimeline = async (startDate: Date, endDate: Date, calendarType?: string): Promise<EmployeeCalendarDay[]> => {
   const startBoundary = new Date(startDate);
   startBoundary.setHours(0, 0, 0, 0);
 
   const endBoundary = new Date(endDate);
   endBoundary.setHours(23, 59, 59, 999);
 
-  // 1. Fetch all employees
-  const empQuery: any = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
-  const employees = await User.find(empQuery).select('name employeeNumber').sort({ name: 1 });
+  // 1. Fetch employees filtered by calendarType if provided ('office' | 'garage')
+  let empQuery: any;
+  if (calendarType === 'office' || calendarType === Roles.EMPLOYEE_OFFICE) {
+    empQuery = { role: Roles.EMPLOYEE_OFFICE, isActive: true };
+  } else if (calendarType === 'garage' || calendarType === Roles.EMPLOYEE_GARAGE) {
+    empQuery = { role: Roles.EMPLOYEE_GARAGE, isActive: true };
+  } else {
+    empQuery = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
+  }
+  const employees = await User.find(empQuery).select('name employeeNumber role').sort({ name: 1 });
 
   // 2. Fetch all punches for the day
   const punches = await Timepunch.find({
@@ -208,6 +216,7 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date): Promi
       employeeId: employeeIdStr,
       employeeName: employee.name,
       employeeNumber: (employee as any).employeeNumber || employeeIdStr,
+      role: (employee as any).role,
       currentStatus,
       segments
     });

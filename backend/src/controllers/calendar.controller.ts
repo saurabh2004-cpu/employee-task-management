@@ -3,7 +3,7 @@ import { getCalendarTimeline, generateICS } from '../services/calendar.service.j
 
 export const getDayView = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { date, startDate, endDate } = req.query;
+    const { date, startDate, endDate, calendarType, role } = req.query;
 
     let start = new Date();
     let end = new Date();
@@ -24,7 +24,8 @@ export const getDayView = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const calendarData = await getCalendarTimeline(start, end);
+    const filterType = (calendarType as string) || (role as string);
+    const calendarData = await getCalendarTimeline(start, end, filterType);
 
     res.status(200).json({
       success: true,
