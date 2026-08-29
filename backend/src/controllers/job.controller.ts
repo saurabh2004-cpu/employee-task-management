@@ -5,7 +5,7 @@ import { TaskLibrary } from '../models/taskLibrary.model.js';
 import { AuditLog } from '../models/auditLog.model.js';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
-import { isEmployeeRole } from '../models/user.model.js';
+import { Roles, isEmployeeRole } from '../models/user.model.js';
 import { getFullImageUrl } from '../utils/image.utils.js';
 import { z } from 'zod';
 import mongoose from 'mongoose';
@@ -294,8 +294,9 @@ export const getJobById = async (req: Request, res: Response): Promise<void> => 
         const emp = t.employeeId;
         const empIdStr = emp?._id ? emp._id.toString() : emp ? emp.toString() : '';
 
-        // If user is an employee, only return tasks assigned to this employee
-        if ((req.user?.isEmployee || isEmployeeRole(req.user?.role as string)) && userId) {
+        // If user is a dedicated employee role, only return tasks assigned to this employee
+        const isPureEmployee = req.user?.role === Roles.EMPLOYEE_OFFICE || req.user?.role === Roles.EMPLOYEE_GARAGE || req.user?.role === 'employee';
+        if (isPureEmployee && userId) {
           if (empIdStr !== userId.toString()) {
             return;
           }

@@ -75,7 +75,7 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
     let retries = 3;
     let savedSuccessfully = false;
 
-    if (isEmployeeRole(role) || req.body.isEmployee) {
+    if (isEmployeeRole(role)) {
       while (retries > 0 && !savedSuccessfully) {
         try {
           generatedEmployeeNumber = await generateNextEmployeeNumber();
@@ -86,7 +86,6 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
             employeeNumber: generatedEmployeeNumber,
             name,
             role: role,
-            isEmployee: true,
             isActive: true,
           });
           await newUser.save();
@@ -110,7 +109,6 @@ export const signUp = async (req: Request, res: Response): Promise<void> => {
         passwordHash,
         name,
         role: role,
-        isEmployee: Boolean(req.body.isEmployee),
         isActive: true,
       });
       await newUser.save();
@@ -149,7 +147,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     const jwtSecret = process.env.JWT_SECRET || 'fallback_secret';
 
     const accessToken = jwt.sign(
-      { userId: user._id, role: user.role, isEmployee: Boolean(user.isEmployee) },
+      { userId: user._id, role: user.role },
       jwtSecret,
       { expiresIn: '8h' }
     );
@@ -182,7 +180,6 @@ export const login = async (req: Request, res: Response): Promise<void> => {
           name: user.name,
           employeeNumber: user.employeeNumber,
           role: user.role,
-          isEmployee: user.isEmployee !== undefined ? user.isEmployee : isEmployeeRole(user.role),
         },
         accessToken,
       });

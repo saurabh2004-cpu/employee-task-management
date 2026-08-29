@@ -135,7 +135,7 @@ export const syncEmployeeStatusWithMongo = async (userId: string) => {
 
 export const syncAllStatusesWithMongo = async () => {
   console.log('Synchronizing Redis cache with MongoDB states...');
-  const empQuery: any = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
+  const empQuery: any = { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, Roles.EMPLOYEE_MANAGER, 'employee_manager', 'employee'] }, isActive: true };
   const employees = await User.find(empQuery);
   for (const emp of employees) {
     await syncEmployeeStatusWithMongo(emp._id.toString());

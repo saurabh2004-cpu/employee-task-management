@@ -5,12 +5,30 @@ import { number } from 'zod';
 export enum Roles {
   EMPLOYEE_OFFICE = 'employee_office',
   EMPLOYEE_GARAGE = 'employee_garage',
-  MANAGER = 'manager',
+  EMPLOYEE_MANAGER = 'employee-manager',
+  MANAGER = 'manager',  
   ADMIN = 'admin'
 }
 
 export const isEmployeeRole = (role: string): boolean => {
-  return role === Roles.EMPLOYEE_OFFICE || role === Roles.EMPLOYEE_GARAGE || role === 'employee';
+  return (
+    role === Roles.EMPLOYEE_OFFICE ||
+    role === Roles.EMPLOYEE_GARAGE ||
+    role === Roles.EMPLOYEE_MANAGER ||
+    role === 'employee-manager' ||
+    role === 'employee_manager' ||
+    role === 'employee'
+  );
+};
+
+export const isManagerRole = (role: string): boolean => {
+  return (
+    role === Roles.MANAGER ||
+    role === Roles.ADMIN ||
+    role === Roles.EMPLOYEE_MANAGER ||
+    role === 'employee-manager' ||
+    role === 'employee_manager'
+  );
 };
 
 export interface IUser extends Document {
@@ -19,8 +37,8 @@ export interface IUser extends Document {
   email: string;
   phone: number;
   passwordHash: string;
-  role: Roles;
-  isEmployee: boolean;
+  role: Roles | string;
+  isEmployee?: boolean;
   isActive: boolean;
   resetOtp?: string | null;
   resetOtpExpiresAt?: Date | null;

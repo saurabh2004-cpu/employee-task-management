@@ -18,9 +18,9 @@ export const createUserSchema = z.object({
     email: z.string().email(),
     phone: z.coerce.string().optional().nullable(),
     password: z.string().optional().nullable(),
-    role: z.nativeEnum(Roles),
-    employeeNumber: z.string().optional(),
-    isEmployee: z.boolean().optional(),
+    role: z.string(),
+    employeeNumber: z.string().optional().nullable(),
+    isActive: z.boolean().optional(),
   }),
 });
 
@@ -30,16 +30,16 @@ export const updateUserSchema = z.object({
     email: z.string().email().optional(),
     phone: z.coerce.string().optional().nullable(),
     password: z.string().optional().nullable(),
-    role: z.nativeEnum(Roles).optional(),
-    isEmployee: z.boolean().optional(),
+    role: z.string().optional(),
+    employeeNumber: z.string().optional().nullable(),
     isActive: z.boolean().optional(),
   }),
 });
 
 export const createUser = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, email, phone, role, password, employeeNumber, isEmployee } = req.body;
-    const isEmp = isEmployee !== undefined ? isEmployee : isEmployeeRole(role);
+    const { name, email, phone, role, password, employeeNumber, isActive } = req.body;
+    const isEmp = isEmployeeRole(role);
 
     const existingUser = await User.findOne({ email: email.toLowerCase() });
     if (existingUser) {
@@ -55,7 +55,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
     }
 
     let newUser;
-    if (isEmp || isEmployeeRole(role)) {
+    if (isEmp) {
       let finalEmployeeNumber = employeeNumber;
       let retries = 3;
       let savedSuccessfully = false;
@@ -75,7 +75,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
             phone,
             passwordHash: passwordHash || empPasswordHash,
             role,
-            isEmployee: true,
+            isActive: isActive !== undefined ? isActive : true,
           });
 
           await newUser.save();
@@ -123,7 +123,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
         phone,
         passwordHash,
         role,
-        isEmployee: Boolean(isEmployee),
+        isActive: isActive !== undefined ? isActive : true,
       });
     }
 
@@ -142,34 +142,33 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
 
 export const getUsers = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { role, isActive, isEmployee } = req.query;
+    const { role, isActive, search } = req.query;
     const filter: any = {};
 
-    if (isEmployee !== undefined && isEmployee !== '') {
-      if (isEmployee === 'true') {
-        filter.$or = [
-          { isEmployee: true },
-          { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }
-        ];
-      } else {
-        filter.isEmployee = false;
-      }
-    } else if (role) {
+    if (role && role !== 'all' && role !== '') {
       if (role === 'employee') {
-        filter.$or = [
-          { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } },
-          { isEmployee: true }
-        ];
+        filter.role = { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, Roles.EMPLOYEE_MANAGER, 'employee-manager', 'employee_manager', 'employee'] };
+      } else if (role === 'manager') {
+        filter.role = { $in: [Roles.MANAGER, Roles.ADMIN, Roles.EMPLOYEE_MANAGER, 'employee-manager', 'employee_manager'] };
       } else {
         filter.role = role;
       }
     }
 
-    if (isActive !== undefined && isActive !== '') {
+    if (isActive !== undefined && isActive !== '' && isActive !== 'all') {
       filter.isActive = isActive === 'true';
     }
 
-    const users = await User.find(filter).select('-passwordHash').sort({ name: 1 });
+    if (search && typeof search === 'string' && search.trim().length > 0) {
+      const s = search.trim();
+      filter.$or = [
+        { name: { $regex: s, $options: 'i' } },
+        { email: { $regex: s, $options: 'i' } },
+        { employeeNumber: { $regex: s, $options: 'i' } },
+      ];
+    }
+
+    const users = await User.find(filter).select('-passwordHash').sort({ createdAt: -1 });
     res.status(200).json({ success: true, users });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Internal server error fetching users' });
@@ -195,17 +194,17 @@ export const getUserById = async (req: Request, res: Response): Promise<void> =>
 export const updateUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, email, phone, role, password, isActive, isEmployee } = req.body;
+    const { name, email, phone, role, password, employeeNumber, isActive } = req.body;
 
     const updateData: any = {};
     if (name) updateData.name = name;
     if (email) updateData.email = email.toLowerCase();
     if (phone !== undefined) updateData.phone = phone;
     if (role) updateData.role = role;
-    if (isEmployee !== undefined) updateData.isEmployee = isEmployee;
+    if (employeeNumber !== undefined) updateData.employeeNumber = employeeNumber;
     if (isActive !== undefined) updateData.isActive = isActive;
 
-    if (password) {
+    if (password && typeof password === 'string' && password.trim().length > 0) {
       const salt = await bcrypt.genSalt(10);
       updateData.passwordHash = await bcrypt.hash(password, salt);
     }

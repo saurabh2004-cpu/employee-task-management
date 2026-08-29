@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import { User, type IUser } from '../models/user.model.js';
+import { User, type IUser, isEmployeeRole, isManagerRole } from '../models/user.model.js';
 import { isTokenBlacklisted } from '../services/redis.service.js';
 
 interface JwtPayload {
@@ -59,10 +59,12 @@ export const requireRole = (roles: string[]) => {
       return;
     }
 
-    const hasRole = roles.includes(req.user.role);
-    const hasEmployeeAccess = roles.includes('employee') && Boolean(req.user.isEmployee);
+    const userRole = req.user.role as string;
+    const hasExplicitRole = roles.includes(userRole);
+    const hasEmployeeAccess = roles.includes('employee') && isEmployeeRole(userRole);
+    const hasManagerAccess = (roles.includes('manager') || roles.includes('admin')) && isManagerRole(userRole);
 
-    if (!hasRole && !hasEmployeeAccess) {
+    if (!hasExplicitRole && !hasEmployeeAccess && !hasManagerAccess) {
       res.status(403).json({ success: false, message: `Forbidden: requires one of roles [${roles.join(', ')}]` });
       return;
     }

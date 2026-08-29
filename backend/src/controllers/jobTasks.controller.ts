@@ -73,7 +73,8 @@ export const getJobTasksByJob = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    if ((req.user?.isEmployee || isEmployeeRole(req.user?.role as string)) && jobTasks && jobTasks.tasks) {
+    const isPureEmployee = req.user?.role === 'employee_office' || req.user?.role === 'employee_garage' || req.user?.role === 'employee';
+    if (isPureEmployee && jobTasks && jobTasks.tasks) {
       const userIdStr = req.user!._id.toString();
       jobTasks.tasks = jobTasks.tasks.filter((t: any) => {
         const emp = t.employeeId;

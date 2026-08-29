@@ -38,11 +38,11 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date, calend
   // 1. Fetch employees filtered by calendarType if provided ('office' | 'garage')
   let empQuery: any;
   if (calendarType === 'office' || calendarType === Roles.EMPLOYEE_OFFICE) {
-    empQuery = { role: Roles.EMPLOYEE_OFFICE, isActive: true };
+    empQuery = { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_MANAGER] }, isActive: true };
   } else if (calendarType === 'garage' || calendarType === Roles.EMPLOYEE_GARAGE) {
-    empQuery = { role: Roles.EMPLOYEE_GARAGE, isActive: true };
+    empQuery = { role: { $in: [Roles.EMPLOYEE_GARAGE, Roles.EMPLOYEE_MANAGER] }, isActive: true };
   } else {
-    empQuery = { $or: [{ isEmployee: true }, { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, 'employee'] } }], isActive: true };
+    empQuery = { role: { $in: [Roles.EMPLOYEE_OFFICE, Roles.EMPLOYEE_GARAGE, Roles.EMPLOYEE_MANAGER, 'employee_manager', 'employee'] }, isActive: true };
   }
   const employees = await User.find(empQuery).select('name employeeNumber role').sort({ name: 1 });
 
@@ -100,7 +100,7 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date, calend
 
     const prevPunch = prevPunchMap.get(employeeIdStr);
     const employeePunches = [];
-    
+
     // If they were punched in prior to the boundary, insert a pseudo-punch at startBoundary
     if (prevPunch && prevPunch.punchType !== PunchType.OUT) {
       employeePunches.push({
@@ -228,7 +228,7 @@ export const getCalendarTimeline = async (startDate: Date, endDate: Date, calend
 export const generateICS = async (employeeId: string, startDate: Date, endDate: Date): Promise<string> => {
   const timelineData = await getCalendarTimeline(startDate, endDate);
   const employeeData = timelineData.find(e => e.employeeId === employeeId);
-  
+
   if (!employeeData) {
     throw new Error('Employee not found or no data available for this range');
   }
@@ -238,7 +238,7 @@ export const generateICS = async (employeeId: string, startDate: Date, endDate: 
   };
 
   const nowString = formatDate(new Date());
-  
+
   let icsString = `BEGIN:VCALENDAR\r\n`;
   icsString += `VERSION:2.0\r\n`;
   icsString += `PRODID:-//Employee Time Log//EN\r\n`;
@@ -249,10 +249,10 @@ export const generateICS = async (employeeId: string, startDate: Date, endDate: 
     if (segment.type === 'work') {
       const startStr = formatDate(new Date(segment.startTime));
       const endStr = formatDate(new Date(segment.endTime || new Date()));
-      
+
       const summary = segment.taskName ? `Task: ${segment.taskName}` : `Standby Work Segment`;
       const description = segment.jobNumber ? `Working on Job ${segment.jobNumber}` : `No specific job allocated.`;
-      
+
       icsString += `BEGIN:VEVENT\r\n`;
       icsString += `UID:${startStr}-${segment.taskId || 'standby'}@company.com\r\n`;
       icsString += `DTSTAMP:${nowString}\r\n`;
