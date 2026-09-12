@@ -18,6 +18,8 @@ router.post('/resume-suspended', requireRole(allowedRoles), resumeSuspendedWork)
 router.post('/dismiss-suspended', requireRole(allowedRoles), dismissSuspendedWork);
 
 router.put('/:id/correction', requireRole(managerRoles), correctTaskTimeLog);
+router.put('/:id/edit', requireRole(managerRoles), correctTaskTimeLog);
 router.post('/:id/revert', requireRole(managerRoles), revertTaskTimeLog);
+router.put('/:id/revert', requireRole(managerRoles), revertTaskTimeLog);
 
 export default router;

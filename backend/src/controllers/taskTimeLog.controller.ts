@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { User } from '../models/user.model.js';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
-import { JobTasks } from '../models/jobTasks.model.js';
+import { JobTasks, getTaskEmployeesList } from '../models/jobTasks.model.js';
 import { updateEmployeeStatus, getEmployeeStatus } from '../services/redis.service.js';
 import { emitStatusUpdate } from '../socket/index.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
@@ -15,6 +15,14 @@ export const startTaskSchema = z.object({
     taskId: z.string().min(1),
   }),
 });
+
+const isTaskMatch = (t: any, targetId: any): boolean => {
+  if (!t || !targetId) return false;
+  const targetStr = (targetId?._id || targetId)?.toString();
+  const taskLibStr = (t.taskId?._id || t.taskId)?.toString();
+  const taskSubIdStr = t._id?.toString();
+  return taskLibStr === targetStr || taskSubIdStr === targetStr;
+};
 
 export const startTask = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -44,14 +52,17 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
 
     // Check JobTasks document
     let jobTasksDoc = await JobTasks.findOne({ jobId });
-    if (jobTasksDoc) {
-      const taskItem = jobTasksDoc.tasks.find((t: any) => 
-        (t.taskId.toString() === taskId || t._id?.toString() === taskId) &&
-        t.employeeId?.toString() === userId.toString()
-      );
-      if (taskItem && taskItem.status === 'completed') {
-        res.status(400).json({ success: false, message: 'Cannot start a task that is already marked as completed.' });
-        return;
+    if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, taskId));
+      if (taskItem) {
+        const assignedList = getTaskEmployeesList(taskItem);
+        const myEntry = assignedList.find((e: any) => 
+          (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+        );
+        if (myEntry && myEntry.status === 'completed') {
+          res.status(400).json({ success: false, message: 'Cannot start a task that is already marked as completed.' });
+          return;
+        }
       }
     }
 
@@ -62,6 +73,26 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
       activeTask.endedAt = startedAt;
       activeTask.durationMinutes = (startedAt.getTime() - activeTask.startedAt.getTime()) / 60000;
       await activeTask.save();
+
+      // Pause old task in JobTasks
+      try {
+        const oldJobTasksDoc = activeTask.jobId.toString() === jobId.toString() ? jobTasksDoc : await JobTasks.findOne({ jobId: activeTask.jobId });
+        if (oldJobTasksDoc && Array.isArray(oldJobTasksDoc.tasks)) {
+          const oldTaskItem = oldJobTasksDoc.tasks.find((t: any) => isTaskMatch(t, activeTask.taskId));
+          if (oldTaskItem) {
+            let oldEmp = (oldTaskItem.employees || []).find((e: any) =>
+              (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+            );
+            if (oldEmp && (oldEmp.status === 'in_progress' || oldEmp.status === 'in-progress')) {
+              oldEmp.status = 'paused';
+              oldJobTasksDoc.markModified('tasks');
+              await oldJobTasksDoc.save();
+            }
+          }
+        }
+      } catch (oldErr) {
+        console.error('Error pausing old task in JobTasks:', oldErr);
+      }
     }
 
     const taskTimeLog = await TaskTimeLog.create({
@@ -71,20 +102,36 @@ export const startTask = async (req: Request, res: Response): Promise<void> => {
       startedAt,
     });
 
+    // Clear suspended work
+    await User.findByIdAndUpdate(userId, { $set: { suspendedWork: null } });
+
     // Update JobTasks status to 'in_progress' for this employee
-    if (jobTasksDoc) {
-      const taskItem = jobTasksDoc.tasks.find((t: any) => 
-        (t.taskId.toString() === taskId || t._id?.toString() === taskId) &&
-        t.employeeId?.toString() === userId.toString()
-      );
+    if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, taskId));
       if (taskItem) {
-        taskItem.status = 'in_progress';
+        let empEntry = (taskItem.employees || []).find((e: any) =>
+          (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+        );
+
+        if (empEntry) {
+          empEntry.status = 'in_progress';
+        } else {
+          const newRecord = {
+            employeeId: userId,
+            status: 'in_progress',
+            taskImage: null,
+          };
+          if (!taskItem.employees) taskItem.employees = [];
+          taskItem.employees.push(newRecord);
+        }
+        jobTasksDoc.markModified('tasks');
         await jobTasksDoc.save();
       }
     } else {
+      const defaultRecord = { employeeId: userId, status: 'in_progress', taskImage: null };
       await JobTasks.create({
         jobId,
-        tasks: [{ taskId, employeeId: userId, status: 'in_progress' }]
+        tasks: [{ taskId, employees: [defaultRecord] }]
       });
     }
 
@@ -122,6 +169,39 @@ export const endTask = async (req: Request, res: Response): Promise<void> => {
       activeTask.endedAt = endedAt;
       activeTask.durationMinutes = (endedAt.getTime() - activeTask.startedAt.getTime()) / 60000;
       await activeTask.save();
+
+      try {
+        const jobTasksDoc = await JobTasks.findOne({ jobId: activeTask.jobId });
+        if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+          const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, activeTask.taskId));
+          if (taskItem) {
+            let empEntry = (taskItem.employees || []).find((e: any) =>
+              (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+            );
+            if (empEntry) {
+              empEntry.status = 'paused';
+            }
+            jobTasksDoc.markModified('tasks');
+            await jobTasksDoc.save();
+          }
+        }
+      } catch (jtErr) {
+        console.error('Error updating task in jobTasksDoc during endTask:', jtErr);
+      }
+
+      // Save to suspendedWork so employee dashboard knows it was paused
+      try {
+        await User.findByIdAndUpdate(userId, {
+          $set: {
+            suspendedWork: {
+              jobId: activeTask.jobId,
+              taskId: activeTask.taskId
+            }
+          }
+        });
+      } catch (uErr) {
+        console.error('Error saving suspendedWork to User during endTask:', uErr);
+      }
     }
 
     const currentStatus = await getEmployeeStatus(userId.toString()) || {};
@@ -136,6 +216,7 @@ export const endTask = async (req: Request, res: Response): Promise<void> => {
 
     res.status(200).json({ success: true, message: 'Task paused' });
   } catch (error) {
+    console.error('Error ending task:', error);
     res.status(500).json({ success: false, message: 'Internal server error ending task' });
   }
 };
@@ -166,22 +247,27 @@ export const finishTask = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    // Update JobTasks status to 'completed' for this employee
+    // Update JobTasks status to 'completed' for THIS employee's task assignment only
     const jobTasksDoc = await JobTasks.findOne({ jobId: targetJobId });
-    if (jobTasksDoc) {
-      const taskItem = jobTasksDoc.tasks.find((t: any) => 
-        (t.taskId.toString() === targetTaskId.toString() || t._id?.toString() === targetTaskId.toString()) &&
-        (t.employeeId?.toString() === userId.toString() || req.user?.role === 'manager' || req.user?.role === 'admin')
-      );
+    if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, targetTaskId));
       if (taskItem) {
-        if (!taskItem.taskImage) {
-          res.status(400).json({
-            success: false,
-            message: 'Please upload a completion image before finishing the task.'
-          });
-          return;
+        let empEntry = (taskItem.employees || []).find((e: any) =>
+          (e.employeeId?._id || e.employeeId)?.toString() === userId.toString() ||
+          req.user?.role === 'manager' || req.user?.role === 'admin'
+        );
+        if (empEntry) {
+          empEntry.status = 'completed';
+        } else if (userId) {
+          empEntry = {
+            employeeId: userId,
+            status: 'completed',
+            taskImage: null,
+          };
+          if (!taskItem.employees) taskItem.employees = [];
+          taskItem.employees.push(empEntry);
         }
-        taskItem.status = 'completed';
+        jobTasksDoc.markModified('tasks');
         await jobTasksDoc.save();
       }
     }
@@ -193,11 +279,12 @@ export const finishTask = async (req: Request, res: Response): Promise<void> => 
       since: endedAt.toISOString(),
     };
 
-    // Auto-close Job if all tasks are completed
+    // Auto-close Job ONLY if all assigned employees on all tasks in this job are completed
     if (targetJobId) {
       const parentJob = await Job.findById(targetJobId);
       if (parentJob && jobTasksDoc) {
-        const allTasksCompleted = jobTasksDoc.tasks.length > 0 && jobTasksDoc.tasks.every((t: any) => t.status === 'completed');
+        const allAssigned = jobTasksDoc.tasks.flatMap((t: any) => getTaskEmployeesList(t));
+        const allTasksCompleted = allAssigned.length > 0 && allAssigned.every((e: any) => e.status === 'completed');
 
         if (allTasksCompleted && parentJob.status !== 'completed') {
           // Close Master Job
@@ -265,13 +352,23 @@ export const resumeSuspendedWork = async (req: Request, res: Response): Promise<
     });
 
     const jobTasksDoc = await JobTasks.findOne({ jobId });
-    if (jobTasksDoc) {
-      const taskItem = jobTasksDoc.tasks.find((t: any) => 
-        (t.taskId.toString() === taskId.toString() || t._id?.toString() === taskId.toString()) &&
-        t.employeeId?.toString() === userId.toString()
-      );
+    if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+      const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, taskId));
       if (taskItem) {
-        taskItem.status = 'in_progress';
+        let empEntry = (taskItem.employees || []).find((e: any) =>
+          (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+        );
+        if (empEntry) {
+          empEntry.status = 'in_progress';
+        } else {
+          if (!taskItem.employees) taskItem.employees = [];
+          taskItem.employees.push({
+            employeeId: userId,
+            status: 'in_progress',
+            taskImage: null,
+          });
+        }
+        jobTasksDoc.markModified('tasks');
         await jobTasksDoc.save();
       }
     }
@@ -384,7 +481,7 @@ export const correctTaskTimeLog = async (req: Request, res: Response): Promise<v
 export const revertTaskTimeLog = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { editReason } = req.body;
+    const { editReason } = req.body || {};
     const managerId = req.user?._id;
 
     if (!managerId) {
@@ -392,10 +489,9 @@ export const revertTaskTimeLog = async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    if (!editReason || editReason.trim().length < 10) {
-      res.status(400).json({ success: false, message: 'Reason for reverting is required and must be at least 10 characters long' });
-      return;
-    }
+    const reason = (editReason && typeof editReason === 'string' && editReason.trim().length >= 10)
+      ? editReason.trim()
+      : 'Reverted to original captured data by manager';
 
     const log = await TaskTimeLog.findById(id);
     if (!log) {
@@ -417,7 +513,7 @@ export const revertTaskTimeLog = async (req: Request, res: Response): Promise<vo
       editedDurationMinutes: log.durationMinutes || 0,
       editedBy: managerId as any,
       editedAt: new Date(),
-      editReason: `Reverted to original: ${editReason}`
+      editReason: `Reverted to original: ${reason}`
     });
 
     log.editedStartedAt = undefined;

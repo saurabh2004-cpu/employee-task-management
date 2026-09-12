@@ -13,7 +13,14 @@ export const generateWorkOrderPDF = async (jobId: string, res: Response) => {
     }
 
     const jobTasksDoc = await JobTasks.findOne({ jobId }).populate('tasks.taskId');
-    const tasks = (jobTasksDoc?.tasks || []).map((t: any) => t.taskId).filter(Boolean);
+    const rawTasks = (jobTasksDoc?.tasks || []).map((t: any) => t.taskId).filter(Boolean);
+    const taskMap = new Map();
+    rawTasks.forEach((t: any) => {
+      if (t?._id && !taskMap.has(t._id.toString())) {
+        taskMap.set(t._id.toString(), t);
+      }
+    });
+    const tasks = Array.from(taskMap.values());
 
     const doc = new PDFDocument({ margin: 50 });
 

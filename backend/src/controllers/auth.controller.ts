@@ -1,4 +1,4 @@
-import type { Request, Response } from 'express';
+import type { Request, Response, CookieOptions } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { Roles, User, isEmployeeRole } from '../models/user.model.js';
@@ -149,7 +149,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     const accessToken = jwt.sign(
       { userId: user._id, role: user.role },
       jwtSecret,
-      { expiresIn: '8h' }
+      { expiresIn: '7d' }
     );
 
     const refreshToken = jwt.sign(
@@ -160,19 +160,20 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 
     // In a real app, you might want to save the refresh token in the DB to allow revoking
 
-    const options = {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict' as const,
-      maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    const isProd = process.env.NODE_ENV === 'production';
+    const baseOptions: CookieOptions = {
+      secure: isProd,
+      sameSite: 'lax',
+      path: '/',
     };
 
     res
       .status(200)
-      .cookie('refreshToken', refreshToken, options)
-      .cookie('accessToken', accessToken, { ...options, maxAge: 8 * 60 * 60 * 1000 })
+      .cookie('refreshToken', refreshToken, { ...baseOptions, httpOnly: true, maxAge: 30 * 24 * 60 * 60 * 1000 })
+      .cookie('accessToken', accessToken, { ...baseOptions, httpOnly: false, maxAge: 7 * 24 * 60 * 60 * 1000 })
       .json({
         success: true,
+        accessToken,
         user: {
           _id: user._id,
           email: user.email,
@@ -181,7 +182,6 @@ export const login = async (req: Request, res: Response): Promise<void> => {
           employeeNumber: user.employeeNumber,
           role: user.role,
         },
-        accessToken,
       });
   } catch (error) {
     console.error('Login error:', error);
@@ -248,17 +248,17 @@ export const logout = async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    const options = {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict' as const,
+    const isProd = process.env.NODE_ENV === 'production';
+    const options: CookieOptions = {
+      secure: isProd,
+      sameSite: 'lax',
       path: '/',
     };
 
     res
       .status(200)
-      .clearCookie('accessToken', options)
-      .clearCookie('refreshToken', options)
+      .clearCookie('accessToken', { ...options, httpOnly: false })
+      .clearCookie('refreshToken', { ...options, httpOnly: true })
       .clearCookie('accessToken')
       .clearCookie('refreshToken')
       .json({ success: true, message: 'Logged out successfully' });

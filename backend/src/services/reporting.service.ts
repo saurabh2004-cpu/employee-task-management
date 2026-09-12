@@ -157,3 +157,160 @@ export const calculateDailyPunchSummary = async (userId: string, date: Date = ne
     tasksCompleted: uniqueTasks.size
   };
 };
+
+export interface IDayBreakdown {
+  date: string;
+  dayName: string;
+  workMinutes: number;
+  productiveMinutes: number;
+  taskMinutes: number;
+  pauseMinutes: number;
+  mealMinutes: number;
+  standbyMinutes: number;
+  jobsWorked: number;
+  tasksCompleted: number;
+}
+
+export interface IJobWorkedDetail {
+  jobId: string;
+  jobNumber: string;
+  category?: string;
+  minutes: number;
+}
+
+export interface IRangeSummary {
+  startDate: string;
+  endDate: string;
+  workMinutes: number;
+  pauseMinutes: number;
+  mealMinutes: number;
+  standbyMinutes: number;
+  productiveMinutes: number;
+  taskMinutes: number;
+  jobsWorked: number;
+  tasksCompleted: number;
+  dailyBreakdown: IDayBreakdown[];
+  jobsWorkedDetails: IJobWorkedDetail[];
+}
+
+export const calculateRangePunchSummary = async (
+  userId: string,
+  startDate: Date,
+  endDate: Date
+): Promise<IRangeSummary> => {
+  const start = new Date(startDate);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(endDate);
+  end.setHours(23, 59, 59, 999);
+
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const dailyBreakdown: IDayBreakdown[] = [];
+
+  const currentDay = new Date(start);
+  while (currentDay <= end) {
+    const daySummary = await calculateDailyPunchSummary(userId, new Date(currentDay));
+    const yyyy = currentDay.getFullYear();
+    const mm = String(currentDay.getMonth() + 1).padStart(2, '0');
+    const dd = String(currentDay.getDate()).padStart(2, '0');
+    const dateStr = `${yyyy}-${mm}-${dd}`;
+    const dayName = dayNames[currentDay.getDay()] || 'Day';
+
+    dailyBreakdown.push({
+      date: dateStr,
+      dayName,
+      workMinutes: daySummary.workMinutes,
+      productiveMinutes: daySummary.productiveMinutes,
+      taskMinutes: daySummary.taskMinutes,
+      pauseMinutes: daySummary.pauseMinutes,
+      mealMinutes: daySummary.mealMinutes,
+      standbyMinutes: daySummary.standbyMinutes,
+      jobsWorked: daySummary.jobsWorked,
+      tasksCompleted: daySummary.tasksCompleted
+    });
+
+    currentDay.setDate(currentDay.getDate() + 1);
+  }
+
+  const workMinutes = dailyBreakdown.reduce((sum, d) => sum + d.workMinutes, 0);
+  const pauseMinutes = dailyBreakdown.reduce((sum, d) => sum + d.pauseMinutes, 0);
+  const mealMinutes = dailyBreakdown.reduce((sum, d) => sum + d.mealMinutes, 0);
+  const productiveMinutes = dailyBreakdown.reduce((sum, d) => sum + d.productiveMinutes, 0);
+  const taskMinutes = dailyBreakdown.reduce((sum, d) => sum + d.taskMinutes, 0);
+  const standbyMinutes = Math.max(0, workMinutes - productiveMinutes);
+
+  // Fetch unique jobs worked during the range
+  const rangeJobLogs = await JobTimeLog.find({
+    userId: new mongoose.Types.ObjectId(userId),
+    $or: [
+      { startedAt: { $gte: start, $lte: end } },
+      { editedStartedAt: { $gte: start, $lte: end } }
+    ]
+  }).populate('jobId', 'jobNumber category');
+
+  const rangeTaskLogs = await TaskTimeLog.find({
+    userId: new mongoose.Types.ObjectId(userId),
+    $or: [
+      { startedAt: { $gte: start, $lte: end } },
+      { editedStartedAt: { $gte: start, $lte: end } }
+    ]
+  });
+
+  const uniqueJobIds = new Set<string>();
+  const jobsMap = new Map<string, IJobWorkedDetail>();
+
+  rangeJobLogs.forEach((log: any) => {
+    if (!log.jobId) return;
+    const jId = (log.jobId._id || log.jobId).toString();
+    uniqueJobIds.add(jId);
+    let dur = log.editedDurationMinutes !== undefined ? log.editedDurationMinutes : (log.durationMinutes || 0);
+    if (!log.endedAt && !log.editedEndedAt) {
+      const now = new Date();
+      const endTime = now < end ? now : end;
+      const startVal = log.editedStartedAt ? new Date(log.editedStartedAt) : new Date(log.startedAt);
+      dur = Math.max(0, (endTime.getTime() - startVal.getTime()) / 60000);
+    }
+
+    if (!jobsMap.has(jId)) {
+      jobsMap.set(jId, {
+        jobId: jId,
+        jobNumber: log.jobId.jobNumber || 'Unknown Job',
+        category: log.jobId.category,
+        minutes: Math.round(dur)
+      });
+    } else {
+      const existing = jobsMap.get(jId)!;
+      existing.minutes += Math.round(dur);
+    }
+  });
+
+  const uniqueTaskIds = new Set<string>();
+  rangeTaskLogs.forEach((log: any) => {
+    if (log.taskId) {
+      uniqueTaskIds.add((log.taskId._id || log.taskId).toString());
+    }
+  });
+
+  const jobsWorkedDetails = Array.from(jobsMap.values()).sort((a, b) => b.minutes - a.minutes);
+
+  const yyyyStart = start.getFullYear();
+  const mmStart = String(start.getMonth() + 1).padStart(2, '0');
+  const ddStart = String(start.getDate()).padStart(2, '0');
+  const yyyyEnd = end.getFullYear();
+  const mmEnd = String(end.getMonth() + 1).padStart(2, '0');
+  const ddEnd = String(end.getDate()).padStart(2, '0');
+
+  return {
+    startDate: `${yyyyStart}-${mmStart}-${ddStart}`,
+    endDate: `${yyyyEnd}-${mmEnd}-${ddEnd}`,
+    workMinutes,
+    pauseMinutes,
+    mealMinutes,
+    standbyMinutes,
+    productiveMinutes,
+    taskMinutes,
+    jobsWorked: uniqueJobIds.size,
+    tasksCompleted: uniqueTaskIds.size,
+    dailyBreakdown,
+    jobsWorkedDetails
+  };
+};

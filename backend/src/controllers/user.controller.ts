@@ -4,8 +4,8 @@ import bcrypt from 'bcryptjs';
 import { Timepunch } from '../models/timepunch.model.js';
 import { Job } from '../models/job.model.js';
 import { TaskLibrary } from '../models/taskLibrary.model.js';
-import { JobTasks } from '../models/jobTasks.model.js';
-import { calculateDailyPunchSummary } from '../services/reporting.service.js';
+import { JobTasks, getTaskEmployeesList } from '../models/jobTasks.model.js';
+import { calculateDailyPunchSummary, calculateRangePunchSummary } from '../services/reporting.service.js';
 import { getEmployeeStatus } from '../services/redis.service.js';
 import mongoose from 'mongoose';
 import { z } from 'zod';
@@ -253,8 +253,10 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
     if (profile?.suspendedWork && profile.suspendedWork.jobId && profile.suspendedWork.taskId) {
       const jobTasksDoc = await JobTasks.findOne({ jobId: profile.suspendedWork.jobId });
       const taskItem = jobTasksDoc?.tasks.find((t: any) => t.taskId.toString() === profile!.suspendedWork!.taskId.toString() || t._id?.toString() === profile!.suspendedWork!.taskId.toString());
+      const assigned = taskItem ? getTaskEmployeesList(taskItem) : [];
+      const myEntry = assigned.find((e: any) => (e.employeeId?._id || e.employeeId)?.toString() === userId.toString());
 
-      if (taskItem && taskItem.status !== 'completed') {
+      if (taskItem && (!myEntry || myEntry.status !== 'completed')) {
         const sJob = await Job.findById(profile.suspendedWork.jobId).select('jobNumber');
         const sTask = await TaskLibrary.findById(profile.suspendedWork.taskId).select('name');
         
@@ -285,8 +287,31 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
       activeTaskDetails = await TaskLibrary.findById(currentStatusData.currentTask).select('name estimatedMinutes');
     }
 
-    // Call Reporting Service
-    const summary = await calculateDailyPunchSummary(userId.toString());
+    // Call Reporting Service for Today, This Week, and Previous Week
+    const now = new Date();
+    const dayOfWeek = now.getDay();
+    const diffToMonday = (dayOfWeek === 0 ? -6 : 1) - dayOfWeek;
+    
+    const startOfWeek = new Date(now);
+    startOfWeek.setDate(now.getDate() + diffToMonday);
+    startOfWeek.setHours(0, 0, 0, 0);
+
+    const endOfWeek = new Date(startOfWeek);
+    endOfWeek.setDate(startOfWeek.getDate() + 6);
+    endOfWeek.setHours(23, 59, 59, 999);
+
+    const startOfLastWeek = new Date(startOfWeek);
+    startOfLastWeek.setDate(startOfWeek.getDate() - 7);
+
+    const endOfLastWeek = new Date(startOfWeek);
+    endOfLastWeek.setDate(startOfWeek.getDate() - 1);
+    endOfLastWeek.setHours(23, 59, 59, 999);
+
+    const [summary, thisWeekSummary, previousWeekSummary] = await Promise.all([
+      calculateDailyPunchSummary(userId.toString()),
+      calculateRangePunchSummary(userId.toString(), startOfWeek, endOfWeek),
+      calculateRangePunchSummary(userId.toString(), startOfLastWeek, endOfLastWeek)
+    ]);
 
     res.status(200).json({
       success: true,
@@ -295,10 +320,58 @@ export const getEmployeeDashboard = async (req: Request, res: Response): Promise
       activeJobDetails,
       activeTaskDetails,
       summary,
+      thisWeekSummary,
+      previousWeekSummary,
       suspendedWork: validSuspendedWork
     });
   } catch (error) {
     console.error('Error fetching employee dashboard:', error);
     res.status(500).json({ success: false, message: 'Internal server error fetching dashboard' });
+  }
+};
+
+export const getEmployeeWeeklyReport = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user?._id;
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' });
+      return;
+    }
+
+    const { startDate, endDate, period } = req.query;
+
+    let start: Date;
+    let end: Date;
+
+    if (startDate && endDate) {
+      start = new Date(startDate as string);
+      end = new Date(endDate as string);
+    } else {
+      const now = new Date();
+      const dayOfWeek = now.getDay();
+      const diffToMonday = (dayOfWeek === 0 ? -6 : 1) - dayOfWeek;
+      const startOfThisWeek = new Date(now);
+      startOfThisWeek.setDate(now.getDate() + diffToMonday);
+      startOfThisWeek.setHours(0, 0, 0, 0);
+
+      if (period === 'previous_week') {
+        start = new Date(startOfThisWeek);
+        start.setDate(startOfThisWeek.getDate() - 7);
+        end = new Date(startOfThisWeek);
+        end.setDate(startOfThisWeek.getDate() - 1);
+        end.setHours(23, 59, 59, 999);
+      } else {
+        start = startOfThisWeek;
+        end = new Date(startOfThisWeek);
+        end.setDate(startOfThisWeek.getDate() + 6);
+        end.setHours(23, 59, 59, 999);
+      }
+    }
+
+    const report = await calculateRangePunchSummary(userId.toString(), start, end);
+    res.status(200).json({ success: true, report });
+  } catch (error) {
+    console.error('Error fetching employee weekly report:', error);
+    res.status(500).json({ success: false, message: 'Internal server error fetching report' });
   }
 };

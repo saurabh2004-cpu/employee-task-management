@@ -2,8 +2,9 @@ import type { Request, Response } from 'express';
 import { JobTimeLog } from '../models/jobTimeLog.model.js';
 import { TaskTimeLog } from '../models/taskTimeLog.model.js';
 import { Job } from '../models/job.model.js';
+import { User } from '../models/user.model.js';
 import { updateEmployeeStatus, getEmployeeStatus } from '../services/redis.service.js';
-import { JobTasks } from '../models/jobTasks.model.js';
+import { JobTasks, getTaskEmployeesList } from '../models/jobTasks.model.js';
 import { emitStatusUpdate } from '../socket/index.js';
 import { z } from 'zod';
 
@@ -82,11 +83,51 @@ export const endJob = async (req: Request, res: Response): Promise<void> => {
 
     const endedAt = new Date();
 
+const isTaskMatch = (t: any, targetId: any): boolean => {
+  if (!t || !targetId) return false;
+  const targetStr = (targetId?._id || targetId)?.toString();
+  const taskLibStr = (t.taskId?._id || t.taskId)?.toString();
+  const taskSubIdStr = t._id?.toString();
+  return taskLibStr === targetStr || taskSubIdStr === targetStr;
+};
+
     const activeTask = await TaskTimeLog.findOne({ userId, endedAt: { $exists: false } });
     if (activeTask) {
       activeTask.endedAt = endedAt;
       activeTask.durationMinutes = (endedAt.getTime() - activeTask.startedAt.getTime()) / 60000;
       await activeTask.save();
+
+      try {
+        const jobTasksDoc = await JobTasks.findOne({ jobId: activeTask.jobId });
+        if (jobTasksDoc && Array.isArray(jobTasksDoc.tasks)) {
+          const taskItem = jobTasksDoc.tasks.find((t: any) => isTaskMatch(t, activeTask.taskId));
+          if (taskItem) {
+            let empEntry = (taskItem.employees || []).find((e: any) =>
+              (e.employeeId?._id || e.employeeId)?.toString() === userId.toString()
+            );
+            if (empEntry) {
+              empEntry.status = 'paused';
+            }
+            jobTasksDoc.markModified('tasks');
+            await jobTasksDoc.save();
+          }
+        }
+      } catch (jtErr) {
+        console.error('Error updating task in jobTasksDoc during endJob:', jtErr);
+      }
+
+      try {
+        await User.findByIdAndUpdate(userId, {
+          $set: {
+            suspendedWork: {
+              jobId: activeTask.jobId,
+              taskId: activeTask.taskId
+            }
+          }
+        });
+      } catch (uErr) {
+        console.error('Error setting suspendedWork during endJob:', uErr);
+      }
     }
 
     const activeJob = await JobTimeLog.findOne({ userId, endedAt: { $exists: false } });
@@ -129,19 +170,25 @@ export const finishJob = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Verify all tasks in job are completed
+    // Verify tasks assigned to this employee in the job are completed
     const jobTasksDoc = await JobTasks.findOne({ jobId });
-    const allTasksCompleted = jobTasksDoc && jobTasksDoc.tasks.length > 0 && jobTasksDoc.tasks.every((t: any) => t.status === 'completed');
+    const isManager = req.user?.role === 'manager' || req.user?.role === 'admin';
 
-    if (!allTasksCompleted) {
-      res.status(400).json({ success: false, message: 'Cannot finish job until all tasks are completed.' });
-      return;
+    if (!isManager && jobTasksDoc) {
+      const myTasks = jobTasksDoc.tasks.filter((t: any) => {
+        const assigned = getTaskEmployeesList(t);
+        return assigned.some((e: any) => (e.employeeId?._id || e.employeeId)?.toString() === userId.toString());
+      });
+      const myTasksCompleted = myTasks.length > 0 && myTasks.every((t: any) => {
+        const assigned = getTaskEmployeesList(t);
+        const myEntry = assigned.find((e: any) => (e.employeeId?._id || e.employeeId)?.toString() === userId.toString());
+        return myEntry && myEntry.status === 'completed';
+      });
+      if (!myTasksCompleted) {
+        res.status(400).json({ success: false, message: 'Cannot finish job until all your assigned tasks are completed.' });
+        return;
+      }
     }
-
-    // All tasks completed. Update Job status
-    job.status = 'completed';
-    job.completedAt = new Date();
-    await job.save();
 
     // End active job timer if running
     const endedAt = new Date();
@@ -170,7 +217,19 @@ export const finishJob = async (req: Request, res: Response): Promise<void> => {
     await updateEmployeeStatus(userId.toString(), statusPayload);
     emitStatusUpdate(userId.toString(), statusPayload);
 
-    res.status(200).json({ success: true, message: 'Job successfully finished and closed.' });
+    // Only close the master Job if all tasks across all assignees are completed, or if a manager manually finished it
+    const allAssigned = jobTasksDoc ? jobTasksDoc.tasks.flatMap((t: any) => getTaskEmployeesList(t)) : [];
+    const allTasksCompleted = allAssigned.length > 0 && allAssigned.every((e: any) => e.status === 'completed');
+    if (allTasksCompleted || isManager) {
+      job.status = 'completed';
+      job.completedAt = endedAt;
+      await job.save();
+    }
+
+    res.status(200).json({
+      success: true,
+      message: (allTasksCompleted || isManager) ? 'Job successfully finished and closed.' : 'Your tasks on this job are finished.'
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Internal server error finishing job' });
   }
@@ -247,7 +306,7 @@ export const correctJobTimeLog = async (req: Request, res: Response): Promise<vo
 export const revertJobTimeLog = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { editReason } = req.body;
+    const { editReason } = req.body || {};
     const managerId = req.user?._id;
 
     if (!managerId) {
@@ -255,10 +314,9 @@ export const revertJobTimeLog = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    if (!editReason || editReason.trim().length < 10) {
-      res.status(400).json({ success: false, message: 'Reason for reverting is required and must be at least 10 characters long' });
-      return;
-    }
+    const reason = (editReason && typeof editReason === 'string' && editReason.trim().length >= 10)
+      ? editReason.trim()
+      : 'Reverted to original captured data by manager';
 
     const log = await JobTimeLog.findById(id);
     if (!log) {
@@ -280,7 +338,7 @@ export const revertJobTimeLog = async (req: Request, res: Response): Promise<voi
       editedDurationMinutes: log.durationMinutes || 0,
       editedBy: managerId as any,
       editedAt: new Date(),
-      editReason: `Reverted to original: ${editReason}`
+      editReason: `Reverted to original: ${reason}`
     });
 
     log.editedStartedAt = undefined;
